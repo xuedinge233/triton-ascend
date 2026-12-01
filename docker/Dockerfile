@@ -8,10 +8,9 @@ ARG PIP_INDEX_URL=https://repo.huaweicloud.com/repository/pypi/simple
 ARG PIP_TRUSTED_HOST=repo.huaweicloud.com
 ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
 
-# Defaults for CANN 9.2.x on A3. For A5 (950), pass
-# --build-arg TORCH_VERSION=2.10.0 --build-arg TORCH_NPU_VERSION=2.10.0.post7.
-ARG TORCH_VERSION=2.7.1
-ARG TORCH_NPU_VERSION=2.7.1.post11
+# Ascend recommends this PyTorch and TorchNPU pair for CANN 9.2.x.
+ARG TORCH_VERSION=2.14.0
+ARG TORCH_NPU_VERSION=2.14.0
 
 SHELL ["/bin/bash", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive

@@ -36,14 +36,7 @@ jobs:
         cann_version: ["9.2.1", "9.2.2"]
         chip_type: ["a3", "950"]
         os: [ubuntu22.04]
-        python_version: ["3.10"]
-        include:
-          - chip_type: "a3"
-            torch_version: "2.7.1"
-            torch_npu_version: "2.7.1.post11"
-          - chip_type: "950"
-            torch_version: "2.10.0"
-            torch_npu_version: "2.10.0.post7"
+        python_version: ["3.10", "3.11"]
 
     steps:
       - name: Checkout code
@@ -91,7 +84,5 @@ jobs:
             quay.io/ascend/triton:${{ steps.tags.outputs.tag_latest }}
           build-args: |
             CANN_BASE_IMAGE=quay.io/ascend/cann:${{ steps.tags.outputs.cann_tag }}
-            TORCH_VERSION=${{ matrix.torch_version }}
-            TORCH_NPU_VERSION=${{ matrix.torch_npu_version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
