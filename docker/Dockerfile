@@ -8,9 +8,9 @@ ARG PIP_INDEX_URL=https://repo.huaweicloud.com/repository/pypi/simple
 ARG PIP_TRUSTED_HOST=repo.huaweicloud.com
 ARG TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
 
-# Ascend recommends this PyTorch and TorchNPU pair for CANN 9.2.x.
-ARG TORCH_VERSION=2.14.0
-ARG TORCH_NPU_VERSION=2.14.0
+# Triton-Ascend 3.6.0 and 3.6.0.post2 both list TorchNPU 2.13.0 as compatible.
+ARG TORCH_VERSION=2.13.0
+ARG TORCH_NPU_VERSION=2.13.0
 
 SHELL ["/bin/bash", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive
