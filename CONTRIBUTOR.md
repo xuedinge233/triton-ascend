@@ -2,11 +2,13 @@
 
 Every release of Triton-Ascend would not have been possible without the following contributors:
 
-Updated on 2026-05-06:
+Updated on 2026-07-08:
 
 | No. | Contributor | First Contribution Date | PR |
 |-----|----------------|------|--------|
-| 149 | [ggppff24](https://gitcode.com/ggppff24) | 2026-05-06 | [#1769](https://gitcode.com/Ascend/triton-ascend/merge_requests/1769) |
+| 151 | [TecJesh](https://github.com/TecJesh) | 2026-07-08 | [#46](https://github.com/xuedinge233/triton-ascend/pull/46) |
+| 150 | [ggppff24](https://gitcode.com/ggppff24) | 2026-05-06 | [#1769](https://gitcode.com/Ascend/triton-ascend/merge_requests/1769) |
+| 149 | [xuedinge233](https://github.com/xuedinge233) | 2026-04-30 | [#2](https://github.com/xuedinge233/triton-ascend/pull/2) |
 | 148 | [wxlong_ustc](https://gitcode.com/wxlong_ustc) | 2026-04-29 | [#1733](https://gitcode.com/Ascend/triton-ascend/merge_requests/1733) |
 | 147 | [liwei571](https://gitcode.com/liwei571) | 2026-04-29 | [#1740](https://gitcode.com/Ascend/triton-ascend/merge_requests/1740) |
 | 146 | [WangYiMou](https://gitcode.com/WangYiMou) | 2026-04-28 | [#1697](https://gitcode.com/Ascend/triton-ascend/merge_requests/1697) |
