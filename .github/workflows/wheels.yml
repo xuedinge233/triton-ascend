@@ -1,0 +1,200 @@
+name: Wheel dispatch test
+
+on:
+  workflow_dispatch:
+    inputs:
+      npuir_archive:
+        description: "NPUIR archive directory (npu-ir-latest or stable_YYYYMMDDhhmmss)"
+        type: string
+        default: npu-ir-latest
+
+permissions:
+  contents: read
+
+env:
+  WHEEL_ARTIFACT: cibw-wheels-manylinux_2_34_x86_64-cp312-test-wheels-upload
+
+jobs:
+  Build-Wheels:
+    name: Build x86_64 CPython 3.12 wheel
+    runs-on: linux-amd64-cpu-4
+    container:
+      image: swr.cn-north-12.myhuaweicloud.com/base_image/ascend-ci/cann:9.0.0-a3-ubuntu22.04-py3.12
+      # PYTHON must live under container.env (not job env) so ARC maps it into
+      # the job container's pod-spec env, where the runner pod's postStart hook
+      # (buildkitd node pinning) can read it. Same pattern as vllm-ascend's SOC.
+      env:
+        PYTHON: cp312
+    timeout-minutes: 360
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Set up Python for the NPUIR manifest
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Download NPUIR payload from OBS
+        id: npuir
+        shell: bash
+        env:
+          NPUIR_ARCHIVE: ${{ inputs.npuir_archive || 'npu-ir-latest' }}
+          ARCH: x86_64
+        run: |
+          set -euo pipefail
+          if [[ "$NPUIR_ARCHIVE" != npu-ir-latest && ! "$NPUIR_ARCHIVE" =~ ^stable_[0-9]{14}$ ]]; then
+            echo "::error::Expected npu-ir-latest or stable_YYYYMMDDhhmmss"
+            exit 1
+          fi
+          base_url="https://ascend-cann-open.obs.cn-north-4.myhuaweicloud.com/Triton_Innersource/npu-ir/version"
+          url="$base_url/$NPUIR_ARCHIVE/ascendnpu-ir_2.0.0_linux-${ARCH}.tar.gz"
+          archive="$RUNNER_TEMP/ascendnpu-ir.tar.gz"
+          echo "Downloading $url"
+          curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 "$url" -o "$archive"
+          mkdir .npuir-payload
+          tar -xzf "$archive" -C .npuir-payload
+          rm "$archive"
+          if [[ ! -x .npuir-payload/bin/bishengir-compile || ! -x .npuir-payload/bin/bishengir-opt || ! -d .npuir-payload/lib ]]; then
+            echo "::error::Missing BishengIR compiler, optimizer or lib directory in $url"
+            exit 1
+          fi
+
+          # Compile the Triton plugin's dialects at the same revision as the bundled tools.
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re
+          import xml.etree.ElementTree as ET
+
+          manifest = ET.parse(".npuir-payload/manifest.xml")
+          project = manifest.find("./project[@name='Ascend/AscendNPU-IR']")
+          # OBS manifests use "reversion" for the commit SHA.
+          revision = project.get("reversion", "") if project is not None else ""
+          if not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+              raise SystemExit("Missing AscendNPU-IR commit in manifest.xml")
+          print(f"revision={revision}")
+          PY
+
+      - name: Compute build variables
+        id: vars
+        shell: bash
+        run: |
+          # Parallelism is decided inside the Docker build (the job pod's
+          # cgroup here is tiny and unrelated to the shared buildkitd the
+          # compile actually runs on; see wheels.Dockerfile).
+          BUILD_DATE=$(date -u +%Y%m%d)
+          echo "build_date=${BUILD_DATE}" >> $GITHUB_OUTPUT
+
+      - name: Build wheels
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: .github/workflows/build/wheels.Dockerfile
+          build-args: |
+            MANYLINUX_IMAGE=swr.cn-north-4.myhuaweicloud.com/triton-build/triton:x86-v1
+            PYTHON_VERSION=cp312
+            NPUIR_REF=${{ steps.npuir.outputs.revision }}
+            TRITON_WHEEL_VERSION_SUFFIX=+dev
+            BUILD_DATE=${{ steps.vars.outputs.build_date }}
+          # Same registry-cache pattern as build-docker-image.yml: the dnf and
+          # pip layers of wheels.Dockerfile (kept before the COPY of the
+          # workspace) hit the cache across runs; the source-dependent wheel
+          # build layer still rebuilds, but skips the dependency setup.
+          # cache-from only (no cache-to): the cache is warmed from a single
+          # cache-to run and then read-only, avoiding the expensive mode=max
+          # export on every build.
+          cache-from: type=registry,ref=swr.cn-north-12.myhuaweicloud.com/modelfoundry/triton-wheel-buildcache:x86_64
+          outputs: type=local,dest=./wheelhouse
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.WHEEL_ARTIFACT }}
+          path: ./wheelhouse/*.whl
+          if-no-files-found: error
+          # Wheels are already zip-compressed; skip the re-compress pass.
+          compression-level: 0
+
+  Test-Wheels:
+    name: Test wheel on Ascend 950
+    needs: Build-Wheels
+    runs-on: linux-amd64-a5-2
+    container:
+      # Same image as integration-tests-ascend.yml (proven to pull on these
+      # pods): region cn-southwest-2, tag = cann_version-chip_type-os-pyX.
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/triton:9.1.0-950-ubuntu22.04-py3.12-latest
+    timeout-minutes: 120
+    env:
+      PYTHON: python3
+      PIP_EXTRA_INDEX_URL: "https://repo.huaweicloud.com/ascend/repos/pypi"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          submodules: "true"
+
+      - name: Add git safe directory
+        run: git config --global --add safe.directory "*"
+
+      - name: Download built wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.WHEEL_ARTIFACT }}
+          path: wheelhouse
+
+      - name: Test wheel on NPU
+        shell: bash
+        run: |
+          set -eu
+          WHL=$(ls wheelhouse/*.whl 2>/dev/null | head -1 || true)
+          if [ -z "${WHL}" ]; then
+            echo "No wheel found in the downloaded artifact" >&2
+            exit 1
+          fi
+          echo "Testing ${WHL}"
+          source /usr/local/Ascend/cann/set_env.sh || true
+          # Install the wheel itself; do NOT put any external bisheng
+          # install on PATH, so the backend must use the bundled copy.
+          python3 -m pip install --force-reinstall --no-deps "${WHL}"
+          npu-smi info || true
+          # Verify the wheel actually carries the bundled BishengIR payload
+          # (backend/utils.py prefers this dir; without it the backend falls
+          # back to the system bishengir whose MLIR version mismatches).
+          python3 - <<'PYEOF'
+          import os
+          import triton
+
+          backend_dir = os.path.join(os.path.dirname(triton.__file__), "backends", "ascend", "bishengir")
+          print("bundled bishengir dir:", backend_dir)
+          for tool in ("bishengir-compile", "bishengir-opt"):
+              path = os.path.join(backend_dir, "bin", tool)
+              assert os.path.isfile(path) and os.access(path, os.X_OK), f"missing executable {path}"
+          assert os.path.isdir(os.path.join(backend_dir, "lib")), f"missing libraries in {backend_dir}"
+
+          # Verify the TD build (wheels.Dockerfile TRITON_BUILD_TD=ON) bundled
+          # triton_dist next to triton. File-existence check only: importing
+          # triton_dist pulls runtime deps (torch/shmem) this pod may lack.
+          site_packages = os.path.dirname(os.path.dirname(triton.__file__))
+          libshmem = os.path.join(site_packages, "triton_dist", "language",
+                                  "extra", "libshmem_device.py")
+          print("triton_dist libshmem_device:", libshmem)
+          assert os.path.isfile(libshmem), f"missing {libshmem}"
+          PYEOF
+          python3 -m pip install pytest pytest-xdist 2>/dev/null || true
+          python3 -m pytest -s -v -n 4 --dist=loadfile \
+            third_party/ascend/unittest/pytest_ut/test_01_vector_add.py \
+            third_party/ascend/unittest/pytest_ut/test_02_fused_softmax.py \
+            third_party/ascend/unittest/pytest_ut/test_03_matrix_multiplication.py \
+            third_party/ascend/unittest/pytest_ut/test_05_layer_norm.py \
+            third_party/ascend/unittest/pytest_ut/test_06_fused_attention.py \
+            third_party/ascend/unittest/pytest_ut/test_08_grouped_gemm.py \
+            third_party/ascend/unittest/pytest_ut/test_argmax.py \
+            third_party/ascend/unittest/pytest_ut/test_cumsum.py \
+            third_party/ascend/unittest/pytest_ut/test_add.py \
+            third_party/ascend/unittest/pytest_ut/test_dot.py
