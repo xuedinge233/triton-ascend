@@ -5,10 +5,10 @@ on:
     inputs:
       cutoff_date:
         description: >-
-          Delete wheels by build date (the dev/release YYYYMMDD timestamp in
-          the filename). Either a single date YYYYMMDD (delete everything
-          strictly before it), or a range YYYYMMDD-YYYYMMDD (delete everything
-          inside it, bounds inclusive).
+          Delete wheels by build date or version suffix. Use YYYYMMDD for
+          dates strictly before it, YYYYMMDD-YYYYMMDD for an inclusive range,
+          or a dotted suffix such as .dev or .post for all its numbers.
+          Include a number (e.g. .dev2) to match that suffix exactly.
         required: true
         type: string
         default: "20261020"
@@ -34,7 +34,7 @@ permissions: read-all
 jobs:
 
   Cleanup-Wheels:
-    name: Remove outdated wheels from OBS
+    name: Remove selected wheels from OBS
     runs-on: linux-amd64-cpu-8
     timeout-minutes: 60
 
@@ -61,48 +61,58 @@ jobs:
           mv obsutil_linux_* obsutil
           obsutil/obsutil config -i="${AK}" -k="${SK}" -e=https://obs.cn-north-4.myhuaweicloud.com
 
-      - name: Select outdated wheels
+      - name: Select wheels for cleanup
         shell: bash
         env:
           OBS_DIR: ${{ github.event.inputs.obs_dir }}
-          CUTOFF: ${{ github.event.inputs.cutoff_date }}
+          SELECTOR: ${{ github.event.inputs.cutoff_date }}
         run: |
           set -eu
-          # Accept either a single cutoff date (delete everything strictly
-          # before it) or an inclusive range YYYYMMDD-YYYYMMDD.
-          if [[ "$CUTOFF" =~ ^([0-9]{8})-([0-9]{8})$ ]]; then
+          suffix_re='(\.[A-Za-z]+)[0-9]*$'
+          if [[ "$SELECTOR" =~ ^([0-9]{8})-([0-9]{8})$ ]]; then
             MODE=range
             START=${BASH_REMATCH[1]}
             END=${BASH_REMATCH[2]}
             if [ "$START" -gt "$END" ]; then
-              echo "cutoff_date range start must not be after end, got: $CUTOFF"
+              echo "cutoff_date range start must not be after end, got: $SELECTOR"
               exit 1
             fi
-          elif [[ "$CUTOFF" =~ ^[0-9]{8}$ ]]; then
+          elif [[ "$SELECTOR" =~ ^[0-9]{8}$ ]]; then
             MODE=cutoff
-            START=$CUTOFF
-            END=$CUTOFF
+            START=$SELECTOR
+          elif [[ "$SELECTOR" =~ ^$suffix_re ]]; then
+            MODE=suffix
           else
-            echo "cutoff_date must be YYYYMMDD or YYYYMMDD-YYYYMMDD, got: $CUTOFF"
+            echo "Expected YYYYMMDD, YYYYMMDD-YYYYMMDD, or a version suffix such as .post or .dev2, got: $SELECTOR"
             exit 1
           fi
 
           # List every .whl currently in the directory (non-recursive).
           obsutil/obsutil ls "${OBS_DIR}" -d -s -limit=0 \
-            | grep -oE '[^/]+\.whl$' \
+            | awk -F/ '$NF ~ /.\.whl$/ { print $NF }' \
             | sort -u > all-wheels.txt
           total=$(wc -l < all-wheels.txt)
           echo "Found ${total} wheel(s) in ${OBS_DIR}"
 
-          # A wheel is outdated when the first dev/release date stamp embedded
-          # in its filename (e.g. dev20261022 or +release20260622) falls into
-          # the requested window: strictly before the cutoff in single-date
-          # mode, or inside [START, END] in range mode. Wheels without any
-          # recognizable date stamp are kept and reported separately.
           : > delete-list.txt
           : > keep-list.txt
           : > undated-list.txt
           while IFS= read -r f; do
+            if [[ "$MODE" = suffix ]]; then
+              # name-version[-build]-python-abi-platform.whl
+              version=${f#*-}
+              version=${version%%-*}
+              version=${version%%+*}
+              if [[ "$version" =~ $suffix_re ]] &&
+                 [[ "$SELECTOR" = "${BASH_REMATCH[0]}" || "$SELECTOR" = "${BASH_REMATCH[1]}" ]]; then
+                echo "$f" >> delete-list.txt
+              else
+                echo "$f" >> keep-list.txt
+              fi
+              continue
+            fi
+
+            # Date selectors use the first dev/release timestamp in the filename.
             d=$(printf '%s\n' "$f" \
               | grep -oE '(dev|release)[0-9]{8}' | head -1 \
               | grep -oE '[0-9]{8}$' || true)
@@ -117,21 +127,24 @@ jobs:
             fi
           done < all-wheels.txt
 
-          if [ "$MODE" = "range" ]; then
+          if [ "$MODE" = "suffix" ]; then
+            echo "Would delete $(wc -l < delete-list.txt) wheel(s) matching version suffix $SELECTOR"
+            echo "Would keep   $(wc -l < keep-list.txt) other wheel(s)"
+          elif [ "$MODE" = "range" ]; then
             echo "Would delete $(wc -l < delete-list.txt) wheel(s) (${START} <= date <= ${END})"
             echo "Would keep   $(wc -l < keep-list.txt) wheel(s) (date outside ${START}..${END})"
           else
             echo "Would delete $(wc -l < delete-list.txt) wheel(s) (date < ${START})"
             echo "Would keep   $(wc -l < keep-list.txt) wheel(s) (date >= ${START})"
           fi
-          echo "Undated (always kept): $(wc -l < undated-list.txt)"
-          if [ -s undated-list.txt ]; then
+          if [ "$MODE" != "suffix" ]; then
+            echo "Undated (kept): $(wc -l < undated-list.txt)"
             cat undated-list.txt
           fi
           echo "----- deletion list -----"
           cat delete-list.txt
 
-      - name: Delete outdated wheels and rebuild index
+      - name: Delete selected wheels and rebuild index
         shell: bash
         env:
           OBS_DIR: ${{ github.event.inputs.obs_dir }}
@@ -155,7 +168,7 @@ jobs:
 
           # Regenerate index.html from the remaining wheels.
           obsutil/obsutil ls "${OBS_DIR}" -d -s -limit=0 \
-            | grep -oE '[^/]+\.whl$' \
+            | awk -F/ '$NF ~ /.\.whl$/ { print $NF }' \
             | sort -u > files.txt
           echo "Remaining wheels: $(wc -l < files.txt)"
           while IFS= read -r f; do
