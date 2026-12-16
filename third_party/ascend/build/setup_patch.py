@@ -28,6 +28,11 @@ from pathlib import Path
 import python.build_helpers as build_helpers
 
 try:
+    import pybind11
+except ImportError:
+    pybind11 = None
+
+try:
     from setuptools.command.bdist_wheel import bdist_wheel
 except ImportError:
     from wheel.bdist_wheel import bdist_wheel
@@ -420,20 +425,8 @@ def _ensure_npuir_submodule():
     build_npuir()
 
 
-# In-place rewrites applied to the pinned Triton-Distributed checkout so it
-# builds against the triton 3.8 tree (see _patch_distributed_sources). Each
-# rule must be idempotent: the old text must not match again after the
-# replacement.
 _TD_SOURCE_REWRITES = [
-    # Triton 3.8 renamed include/triton/Tools/Sys/GetEnv.hpp to GetEnv.h
-    # (contents and namespaces unchanged).
     ('"triton/Tools/Sys/GetEnv.hpp"', '"triton/Tools/Sys/GetEnv.h"'),
-    # LLVM 21's mlir-tblgen refuses to generate docs without -dialect= when
-    # the loaded records span more than one dialect, and setup.py builds the
-    # mlir-doc target after the main build. Triton 3.8's own dialect docs
-    # pass it (e.g. -dialect=tt); the pinned TD commit does not. The SIMT
-    # targets are not configured under TRITON_USE_ASCEND, but keep them
-    # adapted for non-ascend TD builds.
     ("add_mlir_doc(DistributedDialect DistributedDialect dialects/ -gen-dialect-doc)",
      "add_mlir_doc(DistributedDialect DistributedDialect dialects/ -gen-dialect-doc -dialect=distributed)"),
     ("add_mlir_doc(DistributedOps DistributedOps dialects/ -gen-op-doc)",
@@ -442,11 +435,44 @@ _TD_SOURCE_REWRITES = [
      "add_mlir_doc(SIMTDialect SIMTDialect dialects/ -gen-dialect-doc -dialect=simt)"),
     ("add_mlir_doc(SIMTOps SIMTOps dialects/ -gen-op-doc)",
      "add_mlir_doc(SIMTOps SIMTOps dialects/ -gen-op-doc -dialect=simt)"),
+    (
+        '  let name = "distributed";\n'
+        '  let cppNamespace = "::mlir::triton::distributed";',
+        '  let name = "distributed";\n'
+        '  let useStrictPropertiesInAssemblyFormat = 0;\n'
+        '  let cppNamespace = "::mlir::triton::distributed";',
+    ),
+    (
+        '#include "mlir/Bytecode/BytecodeWriter.h"\n'
+        '#include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"\n'
+        '#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"\n'
+        '#include "mlir/Dialect/LLVMIR/LLVMDialect.h"\n'
+        '#include "mlir/Dialect/LLVMIR/Transforms/InlinerInterfaceImpl.h"\n'
+        '#include "mlir/Dialect/UB/IR/UBOps.h"',
+        '#include "mlir/Bytecode/BytecodeWriter.h"\n'
+        '#include "mlir/Dialect/Arith/IR/Arith.h"\n'
+        '#include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"\n'
+        '#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"\n'
+        '#include "mlir/Dialect/GPU/IR/GPUDialect.h"\n'
+        '#include "mlir/Dialect/LLVMIR/LLVMDialect.h"\n'
+        '#include "mlir/Dialect/LLVMIR/Transforms/InlinerInterfaceImpl.h"\n'
+        '#include "mlir/Dialect/Math/IR/Math.h"\n'
+        '#include "mlir/Dialect/SCF/IR/SCF.h"\n'
+        '#include "mlir/Dialect/Tensor/IR/Tensor.h"\n'
+        '#include "mlir/Dialect/UB/IR/UBOps.h"',
+    ),
 ]
+
+_TD_REWRITE_MARKERS = {
+    line
+    for old, new in _TD_SOURCE_REWRITES
+    for line in new.splitlines()
+    if line not in set(old.splitlines())
+}
 
 
 def _patch_distributed_sources(distributed_dir):
-    """Adapt the pinned Triton-Distributed checkout to the triton 3.8 tree.
+    """Adapt the pinned Triton-Distributed checkout to the triton 3.9 tree.
 
     The pinned TD commit predates triton 3.8 and upstream TD has no adapted
     commit yet (master still ships the old forms), so apply
@@ -454,7 +480,7 @@ def _patch_distributed_sources(distributed_dir):
     become no-ops once a future TD pin carries the adaptations itself.
     """
     patched = []
-    for pattern in ("*.cc", "*.cpp", "*.h", "*.hpp", "CMakeLists.txt"):
+    for pattern in ("*.cc", "*.cpp", "*.h", "*.hpp", "*.td", "CMakeLists.txt"):
         for path in sorted(distributed_dir.rglob(pattern)):
             try:
                 text = path.read_text(encoding="utf-8")
@@ -467,7 +493,7 @@ def _patch_distributed_sources(distributed_dir):
                 path.write_text(updated, encoding="utf-8")
                 patched.append(path.relative_to(distributed_dir).as_posix())
     if patched:
-        print(f"Adapted Triton-Distributed sources for triton 3.8: {', '.join(patched)}")
+        print(f"Adapted Triton-Distributed sources for triton 3.9: {', '.join(patched)}")
 
 
 def _ensure_distributed_submodule():
@@ -509,7 +535,8 @@ def _ensure_distributed_submodule():
         for name in dirty:
             path = distributed_dir / name
             text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
-            if any(new in text for _, new in _TD_SOURCE_REWRITES):
+            if any(new in text for _, new in _TD_SOURCE_REWRITES) or any(marker in text
+                                                                         for marker in _TD_REWRITE_MARKERS):
                 rewritten.append(name)
         if rewritten:
             checkout_file(rewritten, cwd=distributed_dir)
@@ -587,6 +614,26 @@ def _get_ascend_cmake_args():
     return cmake_args
 
 
+def _get_pybind11_cmake_args(mod):
+    """Return the pybind11 -D args upstream passes from setup.py.
+
+    Kept here so the in-tree setup.py stays pristine: resolve the include
+    dir from PYBIND11_SYSPATH when set (matching get_env_with_keys), else
+    fall back to the installed pybind11 package.
+    """
+    if pybind11 is None:
+        return []
+    pybind11_sys_path = mod.get_env_with_keys(["PYBIND11_SYSPATH"])
+    if pybind11_sys_path:
+        pybind11_include_dir = os.path.join(pybind11_sys_path, "include")
+    else:
+        pybind11_include_dir = pybind11.get_include()
+    return [
+        f"-Dpybind11_INCLUDE_DIR='{pybind11_include_dir}'",
+        f"-Dpybind11_DIR='{pybind11.get_cmake_dir()}'",
+    ]
+
+
 def _get_install_requirements():
     install_requires = [
         "attrs==24.2.0",
@@ -601,7 +648,7 @@ def _get_install_requirements():
         "pybind11",
         "pandas",
         "pyelftools>=0.29",
-        "triton==3.8.0",
+        "triton==3.9.0",
     ]
     return [*install_requires]
 
@@ -669,6 +716,7 @@ def patch_module(mod):
 
             orig_check_call = subprocess.check_call
             asc_extra_args = list(_get_ascend_cmake_args())
+            asc_extra_args.extend(_get_pybind11_cmake_args(mod))
             asc_extra_args.append("-DLLVM_MAJOR_VERSION_24_COMPATIBLE=ON")
             if mod.check_env_flag("TRITON_BUILD_TD", "OFF"):
                 asc_extra_args.append("-DTRITON_BUILD_TD=ON")
