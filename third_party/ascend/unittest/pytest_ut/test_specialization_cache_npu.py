@@ -203,4 +203,17 @@ def test_legacy_option_is_not_a_kernel_argument(compile_graph, name, value):
     run = torch.compile(add_one, fullgraph=True) if compile_graph else add_one
     x = torch.arange(17, device="npu", dtype=torch.float32)
 
-    torch.testing.assert_close(run(x), x + 1)
+    if compile_graph:
+        # torch._inductor compiles Triton kernels in an async process pool and
+        # pickles the compiled kernel back to the parent. Triton's
+        # CompiledKernel holds an unpicklable threading.RLock (_init_lock,
+        # added in triton#13087) that torch's TritonCompileResult.__getstate__
+        # does not strip, so subprocess compilation raises
+        # "cannot pickle '_thread.RLock' object". This test only exercises
+        # legacy option handling, so compile in-process instead.
+        from torch._inductor import config
+
+        with config.patch(compile_threads=1):
+            torch.testing.assert_close(run(x), x + 1)
+    else:
+        torch.testing.assert_close(run(x), x + 1)

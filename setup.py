@@ -21,6 +21,7 @@ from setuptools.command.sdist import sdist
 from dataclasses import dataclass
 
 import nanobind
+import pybind11
 
 try:
     from setuptools.command.bdist_wheel import bdist_wheel
@@ -248,6 +249,17 @@ class CMakeBuild(build_ext):
     def get_nanobind_cmake_args(self):
         return [f"-Dnanobind_ROOT='{nanobind.cmake_dir()}'"]
 
+    def get_pybind11_cmake_args(self):
+        pybind11_sys_path = get_env_with_keys(["PYBIND11_SYSPATH"])
+        if pybind11_sys_path:
+            pybind11_include_dir = os.path.join(pybind11_sys_path, "include")
+        else:
+            pybind11_include_dir = pybind11.get_include()
+        return [
+            f"-Dpybind11_INCLUDE_DIR='{pybind11_include_dir}'",
+            f"-Dpybind11_DIR='{pybind11.get_cmake_dir()}'",
+        ]
+
     def get_proton_cmake_args(self):
         cmake_args = self.get_nanobind_cmake_args()
         cupti_include_dir = get_env_with_keys(["TRITON_CUPTI_INCLUDE_PATH"])
@@ -279,6 +291,7 @@ class CMakeBuild(build_ext):
         ninja_dir = shutil.which('ninja')
         assert ninja_dir is not None, "ninja not found!"
         thirdparty_cmake_args = self.get_nanobind_cmake_args()
+        thirdparty_cmake_args += self.get_pybind11_cmake_args()
         extdir = os.path.abspath(os.path.dirname(self.get_ext_fullpath(ext.path)))
         wheeldir = os.path.dirname(extdir)
 

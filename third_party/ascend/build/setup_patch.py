@@ -421,7 +421,7 @@ def _ensure_npuir_submodule():
 
 
 # In-place rewrites applied to the pinned Triton-Distributed checkout so it
-# builds against the triton 3.8 tree (see _patch_distributed_sources). Each
+# builds against the triton 3.9 tree (see _patch_distributed_sources). Each
 # rule must be idempotent: the old text must not match again after the
 # replacement.
 _TD_SOURCE_REWRITES = [
@@ -430,7 +430,7 @@ _TD_SOURCE_REWRITES = [
     ('"triton/Tools/Sys/GetEnv.hpp"', '"triton/Tools/Sys/GetEnv.h"'),
     # LLVM 21's mlir-tblgen refuses to generate docs without -dialect= when
     # the loaded records span more than one dialect, and setup.py builds the
-    # mlir-doc target after the main build. Triton 3.8's own dialect docs
+    # mlir-doc target after the main build. Triton 3.9's own dialect docs
     # pass it (e.g. -dialect=tt); the pinned TD commit does not. The SIMT
     # targets are not configured under TRITON_USE_ASCEND, but keep them
     # adapted for non-ascend TD builds.
@@ -446,7 +446,7 @@ _TD_SOURCE_REWRITES = [
 
 
 def _patch_distributed_sources(distributed_dir):
-    """Adapt the pinned Triton-Distributed checkout to the triton 3.8 tree.
+    """Adapt the pinned Triton-Distributed checkout to the triton 3.9 tree.
 
     The pinned TD commit predates triton 3.8 and upstream TD has no adapted
     commit yet (master still ships the old forms), so apply
@@ -467,7 +467,7 @@ def _patch_distributed_sources(distributed_dir):
                 path.write_text(updated, encoding="utf-8")
                 patched.append(path.relative_to(distributed_dir).as_posix())
     if patched:
-        print(f"Adapted Triton-Distributed sources for triton 3.8: {', '.join(patched)}")
+        print(f"Adapted Triton-Distributed sources for triton 3.9: {', '.join(patched)}")
 
 
 def _ensure_distributed_submodule():
@@ -601,7 +601,7 @@ def _get_install_requirements():
         "pybind11",
         "pandas",
         "pyelftools>=0.29",
-        "triton==3.8.0",
+        "triton==3.9.0",
     ]
     return [*install_requires]
 

@@ -634,6 +634,10 @@ void parseTritonOp(Operation *tritonOp, const Location &loc,
     parseExpandDims(expandDimsOp, loc, rewriter, offsetMap);
   } else if (auto reshapeOp = dyn_cast<triton::ReshapeOp>(tritonOp)) {
     parseReshape(reshapeOp, loc, rewriter, offsetMap);
+  } else if (auto joinOp = dyn_cast<triton::JoinOp>(tritonOp)) {
+    parseJoin(joinOp, loc, rewriter, offsetMap);
+  } else if (auto transOp = dyn_cast<triton::TransOp>(tritonOp)) {
+    parseTrans(transOp, loc, rewriter, offsetMap);
   } else if (auto clampFOp = dyn_cast<triton::ClampFOp>(tritonOp)) {
     parseClampF(clampFOp, loc, rewriter, offsetMap);
   }
@@ -1193,7 +1197,7 @@ void parseReshape(triton::ReshapeOp op, const Location &loc,
   parse(op.getSrc(), op.getLoc(), rewriter, offsetMap);
   PtrOffsetInfo info = offsetMap.at(op.getSrc());
   if (!info.getPtr() || !isScalarPointer(info.getPtr()) ||
-      (op.getAllowReorder() && dstType.getEncoding())) {
+      dstType.getEncoding()) {
     // Without a common scalar base (or a fixed lane mapping), keep the
     // actual result pointers. Never choose one lane's base for every lane.
     recordOpaqueTensorPointer(dst, offsetMap);
@@ -1202,17 +1206,12 @@ void parseReshape(triton::ReshapeOp op, const Location &loc,
 
   RewriterBase::InsertionGuard guard(rewriter);
   rewriter.setInsertionPoint(op);
-  if (op.getAllowReorder()) {
-    // Choose the order-preserving realization permitted by allow_reorder.
-    // Remaining pointer users and the derived offset must share this mapping.
-    rewriter.modifyOpInPlace(op, [&] { op->removeAttr("allow_reorder"); });
-  }
   auto offsetType = cast<RankedTensorType>(info.getOffset().getType());
   auto reshapedOffsetType = RankedTensorType::get(
       dstType.getShape(), offsetType.getElementType(), dstType.getEncoding());
   Value offset = rewriter.create<triton::ReshapeOp>(
       op.getLoc(), reshapedOffsetType, info.getOffset(),
-      /*allowReorder=*/false, op.getEfficientLayout());
+      op.getEfficientLayout());
   info.setOffset(offset);
   // Reshaping complete offsets preserves addresses, but the old per-axis
   // structure does not describe the new shape. Scalar-like state must also
@@ -1220,6 +1219,32 @@ void parseReshape(triton::ReshapeOp op, const Location &loc,
   info.setUnstructured(dstType.getRank());
   info.setScalarLike(false);
   offsetMap[dst] = info;
+}
+
+void parseJoin(triton::JoinOp op, const Location &loc, RewriterBase &rewriter,
+               llvm::DenseMap<Value, PtrOffsetInfo> &offsetMap) {
+  // tt.join interleaves two tensors along a new minor dimension. The two
+  // operands may have different bases (e.g. tl.cat on distinct pointers), so
+  // the result has no single common scalar base. Keep the actual pointers and
+  // mark the result unstructured.
+  auto dst = op.getResult();
+  auto dstType = dyn_cast<RankedTensorType>(dst.getType());
+  if (!dstType || !isa<triton::PointerType>(dstType.getElementType()))
+    return;
+  recordOpaqueTensorPointer(dst, offsetMap);
+}
+
+void parseTrans(triton::TransOp op, const Location &loc, RewriterBase &rewriter,
+                llvm::DenseMap<Value, PtrOffsetInfo> &offsetMap) {
+  // Permuting a pointer tensor changes the per-lane coordinate mapping (e.g.
+  // the join -> trans -> reshape tl.cat lowering), so the pre-transformation
+  // axis classification no longer describes the result. Keep the actual
+  // pointers and mark the result unstructured.
+  auto dst = op.getResult();
+  auto dstType = dyn_cast<RankedTensorType>(dst.getType());
+  if (!dstType || !isa<triton::PointerType>(dstType.getElementType()))
+    return;
+  recordOpaqueTensorPointer(dst, offsetMap);
 }
 
 void parseClampF(triton::ClampFOp op, const Location &loc,

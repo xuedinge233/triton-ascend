@@ -78,152 +78,6 @@ using namespace TritonToStructured;
 
 namespace {
 
-struct CatPointerShape {
-  int64_t lhsSize;
-  int64_t rhsSize;
-
-  int64_t totalSize() const { return lhsSize + rhsSize; }
-};
-
-struct SplitValues {
-  Value lhs;
-  Value rhs;
-};
-
-FailureOr<CatPointerShape> getCatPointerShape(triton::CatOp catOp) {
-  auto lhsType = dyn_cast<RankedTensorType>(catOp.getLhs().getType());
-  auto rhsType = dyn_cast<RankedTensorType>(catOp.getRhs().getType());
-  auto resultType = dyn_cast<RankedTensorType>(catOp.getType());
-  if (!lhsType || !rhsType || !resultType || lhsType.getRank() != 1 ||
-      rhsType.getRank() != 1 || resultType.getRank() != 1 ||
-      !lhsType.hasStaticShape() || !rhsType.hasStaticShape() ||
-      !resultType.hasStaticShape() ||
-      !isa<triton::PointerType>(lhsType.getElementType()) ||
-      lhsType.getElementType() != rhsType.getElementType() ||
-      lhsType.getElementType() != resultType.getElementType()) {
-    return failure();
-  }
-
-  CatPointerShape shape{lhsType.getDimSize(0), rhsType.getDimSize(0)};
-  if (shape.lhsSize != shape.rhsSize ||
-      resultType.getDimSize(0) != shape.totalSize())
-    return failure();
-  return shape;
-}
-
-bool isCatAlignedValue(Value value, int64_t totalSize) {
-  if (!value)
-    return true;
-  auto type = dyn_cast<RankedTensorType>(value.getType());
-  return type && type.getRank() == 1 && type.hasStaticShape() &&
-         type.getDimSize(0) == totalSize;
-}
-
-SplitValues splitCatAlignedValue(Value value, const CatPointerShape &shape,
-                                 Location loc, PatternRewriter &rewriter) {
-  if (!value)
-    return {};
-
-  auto valueType = cast<RankedTensorType>(value.getType());
-  Type elementType = valueType.getElementType();
-  // Ascend's downstream tensor layout requires byte-aligned mask slices.
-  // Convert back to i1 only after selecting the contiguous halves.
-  if (elementType.isInteger(1)) {
-    auto byteType = valueType.clone(rewriter.getI8Type());
-    Value byteValue = rewriter.create<arith::ExtUIOp>(loc, byteType, value);
-    auto byteHalfType =
-        RankedTensorType::get({shape.lhsSize}, rewriter.getI8Type());
-    SmallVector<OpFoldResult> offsets{rewriter.getIndexAttr(0)};
-    SmallVector<OpFoldResult> sizes{rewriter.getIndexAttr(shape.lhsSize)};
-    SmallVector<OpFoldResult> strides{rewriter.getIndexAttr(1)};
-    Value lhsByte = rewriter.create<tensor::ExtractSliceOp>(
-        loc, byteHalfType, byteValue, offsets, sizes, strides);
-    offsets[0] = rewriter.getIndexAttr(shape.lhsSize);
-    Value rhsByte = rewriter.create<tensor::ExtractSliceOp>(
-        loc, byteHalfType, byteValue, offsets, sizes, strides);
-    auto maskHalfType =
-        RankedTensorType::get({shape.lhsSize}, rewriter.getI1Type());
-    Value lhs = rewriter.create<arith::TruncIOp>(loc, maskHalfType, lhsByte);
-    Value rhs = rewriter.create<arith::TruncIOp>(loc, maskHalfType, rhsByte);
-    return {lhs, rhs};
-  }
-  auto reshapedType = RankedTensorType::get({2, shape.lhsSize}, elementType);
-  auto transposedType = RankedTensorType::get({shape.lhsSize, 2}, elementType);
-  auto halfType = RankedTensorType::get({shape.lhsSize}, elementType);
-
-  Value reshaped = rewriter.create<triton::ReshapeOp>(loc, reshapedType, value);
-  SmallVector<int32_t> order{1, 0};
-  Value transposed =
-      rewriter.create<triton::TransOp>(loc, transposedType, reshaped, order);
-  auto split =
-      rewriter.create<triton::SplitOp>(loc, halfType, halfType, transposed);
-  return {split.getOutLHS(), split.getOutRHS()};
-}
-
-void copyMissingAttrs(Operation *source, Operation *target) {
-  for (NamedAttribute attr : source->getAttrs()) {
-    if (!target->hasAttr(attr.getName()))
-      target->setAttr(attr.getName(), attr.getValue());
-  }
-}
-
-LogicalResult rewriteCatPointerLoad(triton::LoadOp op, triton::CatOp catOp,
-                                    PatternRewriter &rewriter) {
-  FailureOr<CatPointerShape> shape = getCatPointerShape(catOp);
-  if (failed(shape) || !isCatAlignedValue(op.getMask(), shape->totalSize()) ||
-      !isCatAlignedValue(op.getOther(), shape->totalSize())) {
-    return failure();
-  }
-
-  Location loc = op.getLoc();
-  SplitValues masks = splitCatAlignedValue(op.getMask(), *shape, loc, rewriter);
-  SplitValues others =
-      splitCatAlignedValue(op.getOther(), *shape, loc, rewriter);
-  auto lhsLoad = rewriter.create<triton::LoadOp>(
-      loc, catOp.getLhs(), masks.lhs, others.lhs, op.getBoundaryCheck(),
-      op.getPadding(), op.getCache(), op.getEvict(), op.getIsVolatile());
-  auto rhsLoad = rewriter.create<triton::LoadOp>(
-      loc, catOp.getRhs(), masks.rhs, others.rhs, op.getBoundaryCheck(),
-      op.getPadding(), op.getCache(), op.getEvict(), op.getIsVolatile());
-  copyMissingAttrs(op.getOperation(), lhsLoad.getOperation());
-  copyMissingAttrs(op.getOperation(), rhsLoad.getOperation());
-
-  auto result = rewriter.create<triton::CatOp>(
-      loc, op.getType(), ValueRange{lhsLoad.getResult(), rhsLoad.getResult()});
-  copyMissingAttrs(catOp.getOperation(), result.getOperation());
-  rewriter.replaceOp(op, result.getResult());
-  if (catOp.getResult().use_empty())
-    rewriter.eraseOp(catOp);
-  return success();
-}
-
-LogicalResult rewriteCatPointerStore(triton::StoreOp op, triton::CatOp catOp,
-                                     PatternRewriter &rewriter) {
-  FailureOr<CatPointerShape> shape = getCatPointerShape(catOp);
-  if (failed(shape) || !isCatAlignedValue(op.getValue(), shape->totalSize()) ||
-      !isCatAlignedValue(op.getMask(), shape->totalSize())) {
-    return failure();
-  }
-
-  Location loc = op.getLoc();
-  SplitValues values =
-      splitCatAlignedValue(op.getValue(), *shape, loc, rewriter);
-  SplitValues masks = splitCatAlignedValue(op.getMask(), *shape, loc, rewriter);
-  auto lhsStore = rewriter.create<triton::StoreOp>(
-      loc, catOp.getLhs(), values.lhs, masks.lhs, op.getBoundaryCheck(),
-      op.getCache(), op.getEvict());
-  auto rhsStore = rewriter.create<triton::StoreOp>(
-      loc, catOp.getRhs(), values.rhs, masks.rhs, op.getBoundaryCheck(),
-      op.getCache(), op.getEvict());
-  copyMissingAttrs(op.getOperation(), lhsStore.getOperation());
-  copyMissingAttrs(op.getOperation(), rhsStore.getOperation());
-
-  rewriter.eraseOp(op);
-  if (catOp.getResult().use_empty())
-    rewriter.eraseOp(catOp);
-  return success();
-}
-
 // TTIR requires a store value to have the same shape as its pointer. A DSL
 // scalar is consequently represented either by tt.splat of a scalar or by a
 // folded dense splat constant.
@@ -278,6 +132,214 @@ bool shouldDeferScalarPointerBroadcastStore(Value ptr, Value value) {
   return splat && isa<triton::PointerType>(splat.getSrc().getType());
 }
 
+// tl.cat is lowered by the frontend to tt.join -> tt.trans -> tt.reshape. For
+// a rank-1 pointer tensor this produces
+//   %j = tt.join %lhs, %rhs            // [N, 2]
+//   %t = tt.trans %j {order = [1, 0]}  // [2, N]
+//   %p = tt.reshape %t                 // [2N]
+// i.e. the concatenation of the two pointer blocks. The halves may live in
+// different base buffers, so a single linearized memref cannot describe the
+// concatenated pointer. Split the pointer back into the original halves and
+// rewrite the memory operation per-half, then re-join the results with the
+// same value transformation.
+struct CatPointerParts {
+  Value lhs;
+  Value rhs;
+  int64_t lhsSize;
+  int64_t rhsSize;
+
+  int64_t totalSize() const { return lhsSize + rhsSize; }
+};
+
+FailureOr<CatPointerParts> matchCatPointerParts(Value ptr) {
+  auto resultType = dyn_cast<RankedTensorType>(ptr.getType());
+  if (!resultType || resultType.getRank() != 1 || !resultType.hasStaticShape())
+    return failure();
+
+  auto reshape = ptr.getDefiningOp<triton::ReshapeOp>();
+  auto trans =
+      reshape ? reshape.getSrc().getDefiningOp<triton::TransOp>() : nullptr;
+  auto join = trans ? trans.getSrc().getDefiningOp<triton::JoinOp>() : nullptr;
+  if (!reshape || !trans || !join)
+    return failure();
+
+  auto transType = dyn_cast<RankedTensorType>(trans.getType());
+  auto joinType = dyn_cast<RankedTensorType>(join.getType());
+  if (!transType || !joinType || transType.getRank() != 2 ||
+      joinType.getRank() != 2 || joinType.getShape()[1] != 2 ||
+      transType.getShape()[0] != 2 ||
+      transType.getShape()[1] != joinType.getShape()[0])
+    return failure();
+  if (trans.getOrder() != ArrayRef<int32_t>{1, 0})
+    return failure();
+  if (resultType.getDimSize(0) != 2 * joinType.getShape()[0])
+    return failure();
+
+  Value lhs = join.getLhs();
+  Value rhs = join.getRhs();
+  auto lhsType = dyn_cast<RankedTensorType>(lhs.getType());
+  auto rhsType = dyn_cast<RankedTensorType>(rhs.getType());
+  if (!lhsType || !rhsType || lhsType.getRank() != 1 ||
+      rhsType.getRank() != 1 || !lhsType.hasStaticShape() ||
+      !rhsType.hasStaticShape() ||
+      lhsType.getDimSize(0) != joinType.getShape()[0] ||
+      rhsType.getDimSize(0) != joinType.getShape()[0] ||
+      lhsType.getDimSize(0) != rhsType.getDimSize(0))
+    return failure();
+  if (!isa<triton::PointerType>(lhsType.getElementType()) ||
+      lhsType.getElementType() != rhsType.getElementType() ||
+      lhsType.getElementType() != resultType.getElementType())
+    return failure();
+
+  return CatPointerParts{lhs, rhs, lhsType.getDimSize(0),
+                         rhsType.getDimSize(0)};
+}
+
+// A mask/other/value carried on a cat-aligned pointer must cover the full
+// concatenated dimension before it can be split into halves.
+bool isCatAlignedValue(Value value, int64_t totalSize) {
+  if (!value)
+    return true;
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  return type && type.getRank() == 1 && type.hasStaticShape() &&
+         type.getDimSize(0) == totalSize;
+}
+
+struct SplitValues {
+  Value lhs;
+  Value rhs;
+};
+
+// Split a cat-aligned [2N] tensor into its two [N] halves: reshape to [2, N],
+// transpose to [N, 2], and split the minor dimension.
+SplitValues splitCatAlignedValue(Value value, const CatPointerParts &parts,
+                                 Location loc, PatternRewriter &rewriter) {
+  if (!value)
+    return {};
+
+  auto valueType = cast<RankedTensorType>(value.getType());
+  Type elementType = valueType.getElementType();
+  int64_t halfSize = parts.lhsSize;
+  // Ascend's downstream tensor layout requires byte-aligned mask slices.
+  // Convert back to i1 only after selecting the contiguous halves.
+  if (elementType.isInteger(1)) {
+    auto byteType = valueType.clone(rewriter.getI8Type());
+    Value byteValue = rewriter.create<arith::ExtUIOp>(loc, byteType, value);
+    auto byteHalfType = RankedTensorType::get({halfSize}, rewriter.getI8Type());
+    SmallVector<OpFoldResult> offsets{rewriter.getIndexAttr(0)};
+    SmallVector<OpFoldResult> sizes{rewriter.getIndexAttr(halfSize)};
+    SmallVector<OpFoldResult> strides{rewriter.getIndexAttr(1)};
+    Value lhsByte = rewriter.create<tensor::ExtractSliceOp>(
+        loc, byteHalfType, byteValue, offsets, sizes, strides);
+    offsets[0] = rewriter.getIndexAttr(halfSize);
+    Value rhsByte = rewriter.create<tensor::ExtractSliceOp>(
+        loc, byteHalfType, byteValue, offsets, sizes, strides);
+    auto maskHalfType = RankedTensorType::get({halfSize}, rewriter.getI1Type());
+    Value lhs = rewriter.create<arith::TruncIOp>(loc, maskHalfType, lhsByte);
+    Value rhs = rewriter.create<arith::TruncIOp>(loc, maskHalfType, rhsByte);
+    return {lhs, rhs};
+  }
+  auto reshapedType = RankedTensorType::get({2, halfSize}, elementType);
+  auto transposedType = RankedTensorType::get({halfSize, 2}, elementType);
+  auto halfType = RankedTensorType::get({halfSize}, elementType);
+
+  Value reshaped =
+      rewriter.create<triton::ReshapeOp>(loc, reshapedType, value, false);
+  SmallVector<int32_t> order{1, 0};
+  Value transposed =
+      rewriter.create<triton::TransOp>(loc, transposedType, reshaped, order);
+  auto split =
+      rewriter.create<triton::SplitOp>(loc, halfType, halfType, transposed);
+  return {split.getOutLHS(), split.getOutRHS()};
+}
+
+// Rebuild a cat-aligned [2N] tensor from two [N] halves with the inverse of
+// the frontend lowering: join -> trans -> reshape.
+Value rebuildCatAlignedValue(Value lhsValue, Value rhsValue,
+                             const Location &loc, PatternRewriter &rewriter) {
+  int64_t halfSize = cast<RankedTensorType>(lhsValue.getType()).getDimSize(0);
+  Type elementType =
+      cast<RankedTensorType>(lhsValue.getType()).getElementType();
+  Value joined = rewriter.create<triton::JoinOp>(loc, lhsValue, rhsValue);
+  auto transposedType = RankedTensorType::get({2, halfSize}, elementType);
+  SmallVector<int32_t> order{1, 0};
+  Value transposed =
+      rewriter.create<triton::TransOp>(loc, transposedType, joined, order);
+  auto resultType = RankedTensorType::get({2 * halfSize}, elementType);
+  return rewriter.create<triton::ReshapeOp>(loc, resultType, transposed, false)
+      .getResult();
+}
+
+void copyMissingAttrs(Operation *source, Operation *target) {
+  for (NamedAttribute attr : source->getAttrs()) {
+    if (!target->hasAttr(attr.getName()))
+      target->setAttr(attr.getName(), attr.getValue());
+  }
+}
+
+// Drop the join -> trans -> reshape chain once the rewritten memory operation
+// no longer uses it.
+void eraseDeadCatChain(triton::ReshapeOp reshape, PatternRewriter &rewriter) {
+  Operation *trans = reshape.getSrc().getDefiningOp();
+  Operation *join = trans ? trans->getOperand(0).getDefiningOp() : nullptr;
+  if (reshape.getResult().use_empty())
+    rewriter.eraseOp(reshape);
+  if (trans && trans->getResult(0).use_empty())
+    rewriter.eraseOp(trans);
+  if (join && join->getResult(0).use_empty())
+    rewriter.eraseOp(join);
+}
+
+LogicalResult rewriteCatPointerLoad(triton::LoadOp op,
+                                    const CatPointerParts &parts,
+                                    PatternRewriter &rewriter) {
+  if (!isCatAlignedValue(op.getMask(), parts.totalSize()) ||
+      !isCatAlignedValue(op.getOther(), parts.totalSize()))
+    return failure();
+
+  Location loc = op.getLoc();
+  SplitValues masks = splitCatAlignedValue(op.getMask(), parts, loc, rewriter);
+  SplitValues others =
+      splitCatAlignedValue(op.getOther(), parts, loc, rewriter);
+  auto lhsLoad = rewriter.create<triton::LoadOp>(
+      loc, parts.lhs, masks.lhs, others.lhs, op.getBoundaryCheck(),
+      op.getPadding(), op.getCache(), op.getEvict(), op.getIsVolatile());
+  auto rhsLoad = rewriter.create<triton::LoadOp>(
+      loc, parts.rhs, masks.rhs, others.rhs, op.getBoundaryCheck(),
+      op.getPadding(), op.getCache(), op.getEvict(), op.getIsVolatile());
+  copyMissingAttrs(op.getOperation(), lhsLoad.getOperation());
+  copyMissingAttrs(op.getOperation(), rhsLoad.getOperation());
+
+  Value result = rebuildCatAlignedValue(lhsLoad.getResult(),
+                                        rhsLoad.getResult(), loc, rewriter);
+  rewriter.replaceOp(op, result);
+  return success();
+}
+
+LogicalResult rewriteCatPointerStore(triton::StoreOp op,
+                                     const CatPointerParts &parts,
+                                     PatternRewriter &rewriter) {
+  if (!isCatAlignedValue(op.getValue(), parts.totalSize()) ||
+      !isCatAlignedValue(op.getMask(), parts.totalSize()))
+    return failure();
+
+  Location loc = op.getLoc();
+  SplitValues values =
+      splitCatAlignedValue(op.getValue(), parts, loc, rewriter);
+  SplitValues masks = splitCatAlignedValue(op.getMask(), parts, loc, rewriter);
+  auto lhsStore = rewriter.create<triton::StoreOp>(
+      loc, parts.lhs, values.lhs, masks.lhs, op.getBoundaryCheck(),
+      op.getCache(), op.getEvict(), op.getCachePolicyAttr());
+  auto rhsStore = rewriter.create<triton::StoreOp>(
+      loc, parts.rhs, values.rhs, masks.rhs, op.getBoundaryCheck(),
+      op.getCache(), op.getEvict(), op.getCachePolicyAttr());
+  copyMissingAttrs(op.getOperation(), lhsStore.getOperation());
+  copyMissingAttrs(op.getOperation(), rhsStore.getOperation());
+
+  rewriter.eraseOp(op);
+  return success();
+}
+
 } // namespace
 
 LogicalResult LoadConverter::matchAndRewrite(triton::LoadOp op,
@@ -287,9 +349,12 @@ LogicalResult LoadConverter::matchAndRewrite(triton::LoadOp op,
   auto oldMask = op.getMask();
   auto oldOther = op.getOther();
 
-  if (auto catOp = oldPtr.getDefiningOp<triton::CatOp>()) {
-    if (succeeded(rewriteCatPointerLoad(op, catOp, rewriter)))
+  if (auto catParts = matchCatPointerParts(oldPtr); succeeded(catParts)) {
+    if (succeeded(rewriteCatPointerLoad(op, *catParts, rewriter))) {
+      if (auto reshape = oldPtr.getDefiningOp<triton::ReshapeOp>())
+        eraseDeadCatChain(reshape, rewriter);
       return success();
+    }
   }
 
   MemOpTransformer tf(MemOpTransformer::MemType::load, optimizeDynamicOffset);
@@ -344,9 +409,12 @@ LogicalResult StoreConverter::matchAndRewrite(triton::StoreOp op,
   auto oldMask = op.getMask();
   auto oldValue = op.getValue();
 
-  if (auto catOp = oldPtr.getDefiningOp<triton::CatOp>()) {
-    if (succeeded(rewriteCatPointerStore(op, catOp, rewriter)))
+  if (auto catParts = matchCatPointerParts(oldPtr); succeeded(catParts)) {
+    if (succeeded(rewriteCatPointerStore(op, *catParts, rewriter))) {
+      if (auto reshape = oldPtr.getDefiningOp<triton::ReshapeOp>())
+        eraseDeadCatChain(reshape, rewriter);
       return success();
+    }
   }
 
   // AddPtrSplatConverter can preserve a non-singleton zero-stride dimension
@@ -398,7 +466,7 @@ LogicalResult StoreConverter::matchAndRewrite(triton::StoreOp op,
 
   auto storeOp = rewriter.create<triton::StoreOp>(
       loc, newPtr, permuteResult, newMask, op.getBoundaryCheck(), op.getCache(),
-      op.getEvict());
+      op.getEvict(), op.getCachePolicyAttr());
 
   // insert sync_block_unlock
   if (oldMask && !newMask) {
@@ -513,8 +581,11 @@ Value MemOpTransformer::materializeImplicitSelect(Value srcTensor, Value mask,
   }
 
   if (currentType == MemType::store) {
-    auto loadOp = rewriter.create<triton::LoadOp>(loc, other, nullptr, nullptr,
-                                                  ArrayRef<int32_t>(), nullptr);
+    auto loadOp = rewriter.create<triton::LoadOp>(
+        loc, other, /*mask=*/nullptr, /*other=*/nullptr,
+        /*boundaryCheck=*/ArrayRef<int32_t>(), /*padding=*/nullptr,
+        triton::CacheModifier::NONE, triton::EvictionPolicy::NORMAL,
+        /*cachePolicy=*/nullptr);
     other = loadOp.getResult();
   }
 
