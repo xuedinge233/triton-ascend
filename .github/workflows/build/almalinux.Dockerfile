@@ -13,12 +13,9 @@ ENV SCCACHE_CACHE_SIZE="2G"
 # (e.g. BuiltinDialectBytecode.cpp).  The community llvm-build workflow
 # uses llvm-toolset-20.1.8 from the AlmaLinux 8 AppStream for the same
 # baseline era.
-RUN dnf install --assumeyes llvm-toolset-20.1.8
+RUN dnf install --assumeyes clang-20.1.8 lld-20.1.8
 RUN dnf install --assumeyes python39-pip python39-devel git
 RUN alternatives --set python3 /usr/bin/python3.9
-
-ENV PIP_INDEX_URL=http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple \
-    PIP_TRUSTED_HOST=cache-service.nginx-pypi-cache.svc.cluster.local
 
 RUN python3 -m pip install --upgrade pip
 RUN python3 -m pip install --upgrade cmake ninja sccache lit nanobind
