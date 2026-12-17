@@ -428,6 +428,14 @@ _TD_SOURCE_REWRITES = [
     # Triton 3.8 renamed include/triton/Tools/Sys/GetEnv.hpp to GetEnv.h
     # (contents and namespaces unchanged).
     ('"triton/Tools/Sys/GetEnv.hpp"', '"triton/Tools/Sys/GetEnv.h"'),
+    # Keep distributed.extern_call's attributes in attr-dict under LLVM 24,
+    # matching the existing textual IR and the other Triton dialects.
+    (
+        'def Distributed_Dialect : Dialect {\n  let name = "distributed";',
+        'def Distributed_Dialect : Dialect {\n'
+        '  let useStrictPropertiesInAssemblyFormat = 0;\n'
+        '  let name = "distributed";',
+    ),
     # LLVM 21's mlir-tblgen refuses to generate docs without -dialect= when
     # the loaded records span more than one dialect, and setup.py builds the
     # mlir-doc target after the main build. Triton 3.8's own dialect docs
@@ -454,7 +462,7 @@ def _patch_distributed_sources(distributed_dir):
     become no-ops once a future TD pin carries the adaptations itself.
     """
     patched = []
-    for pattern in ("*.cc", "*.cpp", "*.h", "*.hpp", "CMakeLists.txt"):
+    for pattern in ("*.cc", "*.cpp", "*.h", "*.hpp", "CMakeLists.txt", "DistributedDialect.td"):
         for path in sorted(distributed_dir.rglob(pattern)):
             try:
                 text = path.read_text(encoding="utf-8")
@@ -497,7 +505,7 @@ def _ensure_distributed_submodule():
             "fetch",
             "origin",
         ], cwd=distributed_dir)
-        # Undo the include rewrite a previous build left in the tree (see
+        # Undo the source rewrites a previous build left in the tree (see
         # _patch_distributed_sources) so re-checking out the pin, possibly a
         # different one after a pin bump, is not blocked by local changes.
         dirty = subprocess.run([
