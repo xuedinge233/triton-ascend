@@ -16,18 +16,22 @@ RUN sed -i "s|http://archive.ubuntu.com|${APTMIRROR}|g" /etc/apt/sources.list 2>
     sed -i "s|http://security.ubuntu.com|${APTMIRROR}|g" /etc/apt/sources.list 2>/dev/null || true && \
     echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80-retries && \
     echo 'Acquire::http::Timeout "60";' >> /etc/apt/apt.conf.d/80-retries && \
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
+    curl -fsSL --retry 5 https://apt.llvm.org/llvm-snapshot.gpg.key -o /usr/share/keyrings/llvm.asc && \
+    echo 'deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main' \
+        > /etc/apt/sources.list.d/llvm.list && \
     for i in 1 2 3; do \
       apt update && apt install --yes --no-install-recommends --no-install-suggests \
       bash \
       ca-certificates \
-      clang-15 \
-      clang-format \
+      clang-20 \
+      clang-format-20 \
       cmake \
       ccache \
       curl \
       git \
       gnupg \
-      lld-15 \
+      lld-20 \
       make \
       ninja-build \
       sudo \
@@ -40,10 +44,21 @@ RUN sed -i "s|http://archive.ubuntu.com|${APTMIRROR}|g" /etc/apt/sources.list 2>
       || { echo "apt attempt $i failed, retrying..."; sleep 10; [ $i -eq 3 ] && exit 1; }; \
     done && \
     apt clean && rm -rf /var/lib/apt/lists/* && \
-    update-alternatives --install /usr/bin/clang clang /usr/bin/clang-15 100 && \
-    update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-15 100 && \
-    update-alternatives --install /usr/bin/lld lld /usr/bin/lld-15 100 && \
+    update-alternatives --install /usr/bin/clang clang /usr/bin/clang-20 100 && \
+    update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-20 100 && \
+    update-alternatives --install /usr/bin/clang-format clang-format /usr/bin/clang-format-20 100 && \
+    update-alternatives --install /usr/bin/ld.lld ld.lld /usr/bin/ld.lld-20 100 && \
+    update-alternatives --install /usr/bin/lld lld /usr/bin/lld-20 100 && \
     update-ca-certificates
+
+# Test the default drivers used by CMake, including C++20 structured binding captures.
+RUN clang --version | grep -F 'clang version 20.' && \
+    clang++ --version | grep -F 'clang version 20.' && \
+    clang-format --version | grep -F 'version 20.' && \
+    ld.lld --version | grep -F 'LLD 20.' && \
+    echo 'struct S { int x; }; int main() { auto [x] = S(0); return [x] { return x; }(); }' | \
+        clang++ -std=gnu++20 -fuse-ld=lld -x c++ - -o /tmp/check-clang && \
+    /tmp/check-clang && rm /tmp/check-clang
 
 RUN mkdir -p /root/.config/pip && \
     echo -e "[global]\nindex-url = ${PIP_INDEX_URL}\ntrusted-host = ${PIP_TRUSTED_HOST}" > /root/.config/pip/pip.conf
@@ -60,5 +75,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m pip install --timeout 300 -r requirements_dev.txt && \
     python3 -m pip install --timeout 300 -r requirements.txt && \
     python3 -m pip install torch-npu==${TORCH_NPU_VERSION}
+
+RUN python3 -c 'import sys; from importlib.metadata import version; print(sys.version, version("torch"), version("torch-npu")); assert version("torch-npu") == sys.argv[1] and version("torch") == sys.argv[1].split(".post")[0] + "+cpu"' "$TORCH_NPU_VERSION"
 
 WORKDIR /home/triton
