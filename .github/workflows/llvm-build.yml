@@ -21,7 +21,7 @@ env:
 
 permissions:
   contents: read
-  actions: read
+  id-token: write
 
 jobs:
 
@@ -36,6 +36,8 @@ jobs:
         config:
         - {runner: 'Ubuntu 22.04', runs_on: 'ubuntu-22.04', target-os: 'ubuntu', arch: 'x64'}
         - {runner: 'Ubuntu 22.04 ARM64', runs_on: 'ubuntu-22.04-arm', target-os: 'ubuntu', arch: 'arm64'}
+        - {runner: 'AlmaLinux 8', runs_on: 'ubuntu-22.04', target-os: 'almalinux', arch: 'x64'}
+        - {runner: 'AlmaLinux 8 ARM64', runs_on: 'ubuntu-22.04-arm', target-os: 'almalinux', arch: 'arm64'}
 
     steps:
     - name: Checkout Repo
@@ -204,8 +206,8 @@ jobs:
         echo "$libs"
         [[ "$version" == 24.* && "$libs" != *-lxml2* && "$libs" != *-llzma* ]]
         "$sdk/bin/mlir-opt" --version
-        sha256sum "$llvm_install_dir.tar.gz" > "$llvm_install_dir.sha256"
-        cat "$llvm_install_dir.sha256"
+        sha256sum "$llvm_install_dir.tar.gz" > "$RUNNER_TEMP/sdk.sha256"
+        cat "$RUNNER_TEMP/sdk.sha256"
 
     - name: Test CMake import and linking without LibLZMA or LibXml2
       if: matrix.config.target-os == 'ubuntu'
@@ -239,85 +241,49 @@ jobs:
         cmake --build "$test_dir/build"
         "$test_dir/build/consumer"
 
-    - name: Upload verified SDK and its checksum
+    - name: Upload Build Artifacts
       uses: actions/upload-artifact@v4
       with:
-        name: verified-ubuntu-${{ matrix.config.arch }}
-        path: |
-          ${{ env.llvm_install_dir }}.tar.gz
-          ${{ env.llvm_install_dir }}.sha256
+        name: llvm-${{ matrix.config.target-os }}-${{ matrix.config.arch }}
+        path: ${{ env.llvm_install_dir }}.tar.gz
         compression-level: 0
         if-no-files-found: error
 
+    - name: Setup obsutil and upload to OBS
+      if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+      shell: bash
+      env:
+        AK: ${{ secrets.OBS_AK }}
+        SK: ${{ secrets.OBS_SK }}
+        ARCH: ${{ matrix.config.arch == 'x64' && 'amd64' || 'arm64' }}
+      run: |
+        set -eu
+        if [ -z "${AK}" ] || [ -z "${SK}" ]; then
+          echo "OBS credentials are empty."
+          exit 1
+        fi
+        curl -fsSL --retry 3 "https://obs-community.obs.cn-north-1.myhuaweicloud.com/obsutil/current/obsutil_linux_${ARCH}.tar.gz" -o obsutil.tar.gz
+        gzip -t obsutil.tar.gz || { echo "obsutil.tar.gz is not a valid gzip"; exit 1; }
+        tar xzf obsutil.tar.gz
+        rm -f obsutil.tar.gz
+        mv obsutil_linux_* obsutil
+
+        umask 077
+        trap 'rm -f "$HOME/.obsutilconfig"' EXIT
+        obsutil/obsutil config -i="${AK}" -k="${SK}" -e=https://obs.cn-southwest-2.myhuaweicloud.com
+        unset AK SK
+        file="$llvm_install_dir.tar.gz"
+        url="https://triton-ascend-artifacts.obs.myhuaweicloud.com/llvm-builds/$file"
+        status=$(curl -sSI --retry 3 -o /dev/null -w '%{http_code}' "$url")
+        case "$status" in
+          404) obsutil/obsutil cp -u "$file" obs://triton-ascend-artifacts/llvm-builds/ ;;
+          200) echo "Verifying existing object $file" ;;
+          *) echo "Unexpected response for $file: $status"; exit 1 ;;
+        esac
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 3 --retry-all-errors "$url" -o "$file"
+        sha256sum -c sdk.sha256
+        echo "[$file]($url) — SHA-256 $(cut -d' ' -f1 sdk.sha256)" >> "$GITHUB_STEP_SUMMARY"
+
     - name: Dump Sccache Statistics
       run: sccache --show-stats
-
-  publish:
-    needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/ci/llvm-pr3954-b41f0d5e'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 180
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: verified-ubuntu-*
-          merge-multiple: true
-      - name: Verify both inputs and prepare obsutil
-        run: |
-          set -eu
-          sha256sum -c llvm-18f9e623-b41f0d5e-ubuntu-{arm64,x64}.sha256
-          cd "$RUNNER_TEMP"
-          curl -fsSL --retry 3 https://obs-community.obs.cn-north-1.myhuaweicloud.com/obsutil/current/obsutil_linux_amd64.tar.gz -o obsutil.tar.gz
-          tar -xzf obsutil.tar.gz
-          install -m 0700 obsutil_linux_amd64*/obsutil "$RUNNER_TEMP/obsutil"
-      - name: Back up both previous versions and publish the verified tarballs
-        env:
-          AK: ${{ secrets.OBS_AK }}
-          SK: ${{ secrets.OBS_SK }}
-        run: |
-          set -euo pipefail
-          obs="$RUNNER_TEMP/obsutil"
-          cfg="$HOME/.obsutilconfig"
-          umask 077
-          trap 'rm -f "$cfg"' EXIT
-          "$obs" config -i="$AK" -k="$SK" -e=https://obs.cn-southwest-2.myhuaweicloud.com
-          unset AK SK
-          bucket=obs://triton-ascend-artifacts/llvm-builds
-          public=https://triton-ascend-artifacts.obs.myhuaweicloud.com/llvm-builds
-          backup=backups/pr-3954-original-49966729089
-          declare -A old=( [arm64]=ffd091a6ce4b64ebaef75d6e98edd999-32 [x64]=7f700232aaea029551558086fec64d16-33 )
-          declare -A original_sha=(
-            [arm64]=84f305f442741e4fc1b727198cb37a17aecd85e5c0846aa4fb6fac6e64fa78d4
-            [x64]=efda7c78d5cc7f3eda3aa6b564e9a870d3a71198f31557d6801e528e742c8108
-          )
-          etag() { curl -fsSI --retry 3 "$1" | awk 'tolower($1)=="etag:" {gsub(/["\r]/,"",$2); print $2}'; }
-          public_sha() { curl -fsSL --retry 3 "$1" -o "$RUNNER_TEMP/readback" && sha256sum "$RUNNER_TEMP/readback" | cut -d' ' -f1; }
-          declare -A todo
-          for arch in arm64 x64; do
-            file=llvm-18f9e623-b41f0d5e-ubuntu-$arch.tar.gz
-            current=$(etag "$public/$file")
-            expected=$(cut -d' ' -f1 "${file%.tar.gz}.sha256")
-            if [[ "$current" != "${old[$arch]}" ]]; then
-              test "$(public_sha "$public/$file")" = "$expected"
-              echo "$arch already published and verified"
-              continue
-            fi
-            if ! "$obs" stat "$bucket/$backup/$file" >/dev/null; then
-              "$obs" cp "$bucket/$file" "$bucket/$backup/$file" -f
-            fi
-            # Verify the backup against the SHA-256 recorded by the original upload.
-            "$obs" cp "$bucket/$backup/$file" "$RUNNER_TEMP/backup-$arch" -f
-            echo "${original_sha[$arch]}  $RUNNER_TEMP/backup-$arch" | sha256sum -c -
-            rm "$RUNNER_TEMP/backup-$arch"
-            echo "Backup verified: $backup/$file SHA256 ${original_sha[$arch]}"
-            todo[$arch]=yes
-          done
-          for arch in arm64 x64; do
-            [[ -n "${todo[$arch]:-}" ]] || continue
-            file=llvm-18f9e623-b41f0d5e-ubuntu-$arch.tar.gz
-            test "$(etag "$public/$file")" = "${old[$arch]}"
-            "$obs" cp "$file" "$bucket/$file" -f
-            expected=$(cut -d' ' -f1 "${file%.tar.gz}.sha256")
-            test "$(public_sha "$public/$file")" = "$expected"
-            echo "$file public SHA256 $expected"
-          done
