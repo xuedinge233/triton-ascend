@@ -51,8 +51,12 @@ RUN sed -i "s|http://archive.ubuntu.com|${APTMIRROR}|g" /etc/apt/sources.list 2>
     update-alternatives --install /usr/bin/lld lld /usr/bin/lld-20 100 && \
     update-ca-certificates
 
+# The CANN toolchain can put its own ld.lld ahead of /usr/bin.
+ENV PATH="/usr/lib/llvm-20/bin:${PATH}"
+
 # Test the default drivers used by CMake, including C++20 structured binding captures.
-RUN clang --version | grep -F 'clang version 20.' && \
+RUN type -a ld.lld && \
+    clang --version | grep -F 'clang version 20.' && \
     clang++ --version | grep -F 'clang version 20.' && \
     clang-format --version | grep -F 'version 20.' && \
     ld.lld --version | grep -F 'LLD 20.' && \
@@ -76,6 +80,15 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m pip install --timeout 300 -r requirements.txt && \
     python3 -m pip install torch-npu==${TORCH_NPU_VERSION}
 
-RUN python3 -c 'import sys; from importlib.metadata import version; print(sys.version, version("torch"), version("torch-npu")); assert version("torch-npu") == sys.argv[1] and version("torch") == sys.argv[1].split(".post")[0] + "+cpu"' "$TORCH_NPU_VERSION"
+RUN python3 - <<'PYTHON'
+import os
+import sys
+from importlib.metadata import version
+
+expected = os.environ["TORCH_NPU_VERSION"]
+print(sys.version, version("torch"), version("torch-npu"))
+assert version("torch-npu") == expected
+assert version("torch") == expected.split(".post")[0] + "+cpu"
+PYTHON
 
 WORKDIR /home/triton
