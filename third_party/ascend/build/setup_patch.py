@@ -728,20 +728,15 @@ def patch_module(mod):
             # cannot see the in-memory get_llvm_package_info override.  Resolve
             # the Ascend LLVM package here and pass its path via LLVM_SYSPATH.
             ascend_llvm_syspath = _provision_ascend_llvm(mod)
+            sdk_clangxx = None
             if ascend_llvm_syspath:
                 asc_extra_args.append("-DLLVM_SYSPATH=" + ascend_llvm_syspath)
-            # Resolve clang++ for the NVIDIA GSan runtime build (upstream's
-            # find_program is REQUIRED). Prefer the LLVM package's clang++
-            # (upstream's search order), then fall back to PATH. The user can
-            # still override via TRITON_APPEND_CMAKE_ARGS.
+                candidate = os.path.join(ascend_llvm_syspath, "bin", "clang++")
+                if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                    sdk_clangxx = candidate
+            # GSan has its own compiler setting, independent of Triton's C++ compiler.
             if "TRITON_GSAN_CLANGXX" not in os.environ.get("TRITON_APPEND_CMAKE_ARGS", ""):
-                gsan_clangxx = None
-                if ascend_llvm_syspath:
-                    candidate = os.path.join(ascend_llvm_syspath, "bin", "clang++")
-                    if os.path.isfile(candidate):
-                        gsan_clangxx = candidate
-                if not gsan_clangxx:
-                    gsan_clangxx = shutil.which("clang++")
+                gsan_clangxx = sdk_clangxx or shutil.which("clang++")
                 if gsan_clangxx:
                     asc_extra_args.append("-DTRITON_GSAN_CLANGXX=" + gsan_clangxx)
             # Upstream now passes its TRITON_VERSION to CMake (Version.h);
@@ -756,6 +751,11 @@ def patch_module(mod):
                 if (isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "cmake" and "--build" not in cmd
                         and "--install" not in cmd):
                     cmd = list(cmd) + asc_extra_args
+                    # Replace only setup.py's default. Explicit compiler options
+                    # in TRITON_APPEND_CMAKE_ARGS come later and take precedence.
+                    default_cxx = "-DCMAKE_CXX_COMPILER=clang++"
+                    if sdk_clangxx and mod.check_env_flag("TRITON_BUILD_WITH_CLANG_LLD") and default_cxx in cmd:
+                        cmd[cmd.index(default_cxx)] = "-DCMAKE_CXX_COMPILER=" + sdk_clangxx
                 return orig_check_call(cmd, *args, **kwargs)
 
             subprocess.check_call = patched_check_call
