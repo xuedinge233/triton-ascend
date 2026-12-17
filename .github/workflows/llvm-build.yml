@@ -1,200 +1,125 @@
-name: LLVM Build
-
+name: Patch PR 3954 Ubuntu LLVM for GSan
 on:
   push:
-    branches: [ci/llvm-pr3954-b41f0d5e]
-  pull_request:
-    branches: [release/**, main]
-    paths:
-      - cmake/llvm-info.json
-      - third_party/ascend/patch/llvm_patch_*.patch
-      - .github/workflows/llvm-build.yml
-      - .github/workflows/build/almalinux.Dockerfile
-  workflow_dispatch:
-
-concurrency:
-  group: llvm-build-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  SCCACHE_DIR: ${{ github.workspace }}/sccache
+    branches: [ci/llvm-pr3954-gsan20]
 
 permissions:
   contents: read
-  id-token: write
+  actions: read
+
+concurrency:
+  group: llvm-pr3954-gsan20
+  cancel-in-progress: false
 
 jobs:
-
   build:
-    name: Build on ${{ matrix.config.runner }}
-    runs-on: ${{ matrix.config.runs_on }}
-    timeout-minutes: 360
-
+    if: github.repository == 'xuedinge233/triton-ascend'
+    name: Verify GSan on Ubuntu ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        config:
-        - {runner: 'Ubuntu 22.04', runs_on: 'ubuntu-22.04', target-os: 'ubuntu', arch: 'x64'}
-        - {runner: 'Ubuntu 22.04 ARM64', runs_on: 'ubuntu-22.04-arm', target-os: 'ubuntu', arch: 'arm64'}
-        - {runner: 'AlmaLinux 8', runs_on: 'ubuntu-22.04', target-os: 'almalinux', arch: 'x64'}
-        - {runner: 'AlmaLinux 8 ARM64', runs_on: 'ubuntu-22.04-arm', target-os: 'almalinux', arch: 'arm64'}
-
+        include:
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+            sha: c49600b7b50f661410c21d375f6786709dcbe31b2cdcc647522047d6ff762003
+          - arch: x64
+            runner: ubuntu-22.04
+            sha: 728819977d857d5d282c788319b300931366c0b5bddb5894e612ab8e163519e2
+    env:
+      llvm_install_dir: llvm-18f9e623-b41f0d5e-ubuntu-${{ matrix.arch }}
+      original_sha: ${{ matrix.sha }}
     steps:
-    - name: Checkout Repo
-      uses: actions/checkout@v5
-
-    - name: Free disk space
-      uses: jlumbroso/free-disk-space@main
+    - uses: actions/checkout@v5
       with:
-        large-packages: true
-        docker-images: true
+        persist-credentials: false
 
-    - name: Install Clang and LLD 20 (Ubuntu)
-      if: matrix.config.target-os == 'ubuntu'
+    - name: Download the previously verified LLVM 24 package
       shell: bash
       run: |
-        curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /usr/share/keyrings/apt.llvm.org.asc > /dev/null
+        set -euo pipefail
+        df -h .
+        file="$llvm_install_dir.tar.gz"
+        curl -fsSL --retry 5 --retry-all-errors --connect-timeout 30 -C - \
+          "https://triton-ascend-artifacts.obs.myhuaweicloud.com/llvm-builds/$file" -o "$file"
+        echo "$original_sha  $file" | sha256sum -c -
+        tar -xzf "$file"
+        rm "$file"
+        test -x "$llvm_install_dir/bin/llvm-config"
+        test -x "$llvm_install_dir/bin/ld.lld"
+        "$llvm_install_dir/bin/ld.lld" --version | grep 'LLD 24\.'
+        find "$llvm_install_dir" -type f -print0 | sort -z | xargs -0 sha256sum > "$RUNNER_TEMP/original.sha256"
+
+    - name: Add a relocatable clang++ 20 driver without replacing LLVM or LLD
+      shell: bash
+      run: |
+        set -euo pipefail
+        sdk="$GITHUB_WORKSPACE/$llvm_install_dir"
+        curl -fsSL --retry 5 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /usr/share/keyrings/apt.llvm.org.asc >/dev/null
         echo "deb [signed-by=/usr/share/keyrings/apt.llvm.org.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" | sudo tee /etc/apt/sources.list.d/llvm-toolchain.list
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends clang-20 lld-20
-        echo "/usr/lib/llvm-20/bin" >> "$GITHUB_PATH"
-
-    - name: Fetch LLVM Commit Hash
-      shell: bash
-      run: |
-        LLVM_COMMIT_HASH="$(python3 -c "import json; print(json.load(open('cmake/llvm-info.json'))['llvm_hash'])")"
-        echo "Found LLVM commit hash: ${LLVM_COMMIT_HASH}"
-        echo "llvm_commit_hash=${LLVM_COMMIT_HASH}" >> ${GITHUB_ENV}
-
-        SHORT_LLVM_COMMIT_HASH="${LLVM_COMMIT_HASH:0:8}"
-        echo "Short LLVM commit hash: ${SHORT_LLVM_COMMIT_HASH}"
-        echo "short_llvm_commit_hash=${SHORT_LLVM_COMMIT_HASH}" >> ${GITHUB_ENV}
-
-    - name: Compute Patch Hash
-      shell: bash
-      run: |
-        PATCH_DIR="third_party/ascend/patch"
-        if [ -d "${PATCH_DIR}" ] && find "${PATCH_DIR}" -maxdepth 1 -type f -name 'llvm_patch_*.patch' -print -quit | grep -q .; then
-          PATCH_HASH=$(
-            LC_ALL=C find "${PATCH_DIR}" -maxdepth 1 -type f -name 'llvm_patch_*.patch' -print0 \
-              | sort -z \
-              | xargs -0 cat \
-              | sha256sum \
-              | cut -d' ' -f1 \
-              | cut -c1-8
-          )
+        sudo apt-get -o Acquire::Retries=5 update
+        mkdir "$RUNNER_TEMP/clang-debs"
+        cd "$RUNNER_TEMP/clang-debs"
+        apt-get -o Acquire::Retries=5 download clang-20 libclang-common-20-dev libclang-cpp20 libllvm20
+        for deb in *.deb; do dpkg-deb -x "$deb" tools; done
+        cd tools/usr
+        for item in bin/clang++ lib/libLLVM.so.20.1 lib/libclang-cpp.so.20.1 lib/clang/20 share/licenses/clang-20; do
+          [[ ! -e "$sdk/$item" && ! -L "$sdk/$item" ]]
+        done
+        install -m 0755 lib/llvm-20/bin/clang "$sdk/bin/clang++"
+        install -m 0644 lib/*-linux-gnu/libLLVM.so.20.1 lib/*-linux-gnu/libclang-cpp.so.20.1 "$sdk/lib/"
+        mkdir -p "$sdk/lib/clang" "$sdk/share/licenses/clang-20"
+        cp -aL lib/llvm-20/lib/clang/20 "$sdk/lib/clang/"
+        for pkg in clang-20 libclang-common-20-dev libclang-cpp20 libllvm20; do
+          cp -L "share/doc/$pkg/copyright" "$sdk/share/licenses/clang-20/$pkg"
+        done
+        cd "$GITHUB_WORKSPACE"
+        sha256sum -c --quiet "$RUNNER_TEMP/original.sha256"
+        echo 'All original SDK files unchanged'
+        if command -v pigz >/dev/null; then
+          tar -cf - "$llvm_install_dir" | pigz -p 2 > "$llvm_install_dir.tar.gz"
         else
-          PATCH_HASH="00000000"
+          tar -czf "$llvm_install_dir.tar.gz" "$llvm_install_dir"
         fi
-        echo "Patch hash: ${PATCH_HASH}"
-        echo "patch_hash=${PATCH_HASH}" >> ${GITHUB_ENV}
+        # Test the archive contents in a different prefix.
+        mkdir -p "$RUNNER_TEMP/relocated"
+        tar -xzf "$llvm_install_dir.tar.gz" -C "$RUNNER_TEMP/relocated" \
+          "$llvm_install_dir/bin/clang++" "$llvm_install_dir/lib/libLLVM.so.20.1" \
+          "$llvm_install_dir/lib/libclang-cpp.so.20.1" "$llvm_install_dir/lib/clang/20"
+        sdk="$RUNNER_TEMP/relocated/$llvm_install_dir"
+        unset LD_LIBRARY_PATH
+        "$sdk/bin/clang++" --version | grep 'clang version 20\.'
+        test -f "$("$sdk/bin/clang++" -print-resource-dir)/include/stddef.h"
+        ldd "$sdk/bin/clang++" | tee "$RUNNER_TEMP/linked-libs"
+        for lib in libLLVM.so.20.1 libclang-cpp.so.20.1; do
+          resolved=$(awk -v lib="$lib" '$1==lib {print $3}' "$RUNNER_TEMP/linked-libs")
+          test "$(realpath "$resolved")" = "$sdk/lib/$lib"
+        done
 
-        INSTALL_DIR="llvm-${{ env.short_llvm_commit_hash }}-${PATCH_HASH}-${{ matrix.config.target-os }}-${{ matrix.config.arch }}"
-        echo "LLVM installation directory name: ${INSTALL_DIR}"
-        echo "llvm_install_dir=${INSTALL_DIR}" >> ${GITHUB_ENV}
-
-    - name: Checkout LLVM
-      uses: actions/checkout@v5
-      with:
-        repository: llvm/llvm-project
-        path: llvm-project
-        ref: ${{ env.llvm_commit_hash }}
-
-    - name: Apply LLVM patches
+    - name: Build both NVIDIA GSan runtime IR files using the packaged compiler
       shell: bash
       run: |
-        LLVM_SHORT="${{ env.short_llvm_commit_hash }}"
-        PATCH_DIR="third_party/ascend/patch"
-        if [ -d "${PATCH_DIR}" ]; then
-          cd llvm-project
-          for patchfile in ${GITHUB_WORKSPACE}/${PATCH_DIR}/llvm_patch_*.patch; do
-            if [ -f "$patchfile" ]; then
-              echo "Applying $patchfile..."
-              git apply "$patchfile"
-            fi
-          done
-          cd ..
-        fi
-
-    - name: Install Prerequisites
-      shell: bash
-      run: |
-        python3 -m pip install cmake ninja sccache
-        mkdir -p ${{ env.SCCACHE_DIR }}
-        rm -rf ${{ env.SCCACHE_DIR }}/*
-
-    - name: Enable Cache
-      uses: actions/cache@v4
-      with:
-        path: ${{ env.SCCACHE_DIR }}
-        key: ${{ matrix.config.target-os }}-${{ matrix.config.arch }}-${{ env.short_llvm_commit_hash }}-${{ env.patch_hash }}
-        restore-keys: ${{ matrix.config.target-os }}-${{ matrix.config.arch }}-
-
-    - name: Configure, Build, and Install LLVM (Ubuntu)
-      if: matrix.config.target-os == 'ubuntu'
-      shell: bash
-      env:
-        LLVM_INSTALL_DIR: ${{ env.llvm_install_dir }}
-      run: >
-        python3 -m pip install -r llvm-project/mlir/python/requirements.txt
-
-        cmake -GNinja -Bllvm-project/build
-        -DCMAKE_BUILD_TYPE=Release
-        -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-        -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-        -DCMAKE_INSTALL_PREFIX="${LLVM_INSTALL_DIR}"
-        -DCMAKE_LINKER=lld
-        -DLLVM_BUILD_UTILS=ON
-        -DLLVM_BUILD_TOOLS=ON
-        -DLLVM_ENABLE_ASSERTIONS=ON
-        -DMLIR_ENABLE_BINDINGS_PYTHON=OFF
-        -DLLVM_ENABLE_PROJECTS="mlir;lld"
-        -DLLVM_INSTALL_UTILS=ON
-        -DLLVM_TARGETS_TO_BUILD="host;NVPTX;AMDGPU"
-        -DLLVM_ENABLE_TERMINFO=OFF
-        -DLLVM_ENABLE_LIBXML2=OFF
-        -DLLVM_ENABLE_LZMA=OFF
-        -DLLVM_ENABLE_ZSTD=OFF
-        -DLLVM_PARALLEL_LINK_JOBS=1
-        llvm-project/llvm
-
-        ninja -C llvm-project/build install
-
-        tar czf "${LLVM_INSTALL_DIR}.tar.gz" "${LLVM_INSTALL_DIR}"
-
-    - name: Ensure sccache dir exists
-      if: matrix.config.target-os == 'almalinux'
-      env:
-        SCCACHE_DIR_PATH: ${{ env.SCCACHE_DIR }}
-      run: |
-        mkdir -p "${SCCACHE_DIR_PATH}"
-        touch "${SCCACHE_DIR_PATH}/.gitkeep"
-
-    - name: Build LLVM Image (AlmaLinux)
-      if: matrix.config.target-os == 'almalinux'
-      uses: docker/build-push-action@v7
-      with:
-        context: .
-        file: .github/workflows/build/almalinux.Dockerfile
-        build-args: |
-          BASE_IMAGE=almalinux:8.10-20250411
-          llvm_dir=llvm-project
-        target: output
-        outputs: type=local,dest=.
-
-    - name: Extract LLVM Artifacts (AlmaLinux)
-      if: matrix.config.target-os == 'almalinux'
-      shell: bash
-      env:
-        SCCACHE_DIR_PATH: ${{ env.SCCACHE_DIR }}
-        LLVM_INSTALL_DIR: ${{ env.llvm_install_dir }}
-      run: |
-        rm -rf "${SCCACHE_DIR_PATH}" "${LLVM_INSTALL_DIR}"
-        tar xzf llvm.tar.gz
-        mv install "${LLVM_INSTALL_DIR}"
-        tar czf "${LLVM_INSTALL_DIR}.tar.gz" "${LLVM_INSTALL_DIR}"
-        tar xzf sccache.tar.gz
-        rm -f llvm.tar.gz sccache.tar.gz
+        set -euo pipefail
+        sdk="$RUNNER_TEMP/relocated/$llvm_install_dir"
+        probe="$RUNNER_TEMP/gsan"
+        mkdir -p "$probe"
+        {
+          echo 'cmake_minimum_required(VERSION 3.20)'
+          echo 'project(triton LANGUAGES NONE)'
+          echo "set(triton_SOURCE_DIR \"$GITHUB_WORKSPACE\")"
+          echo 'set(TRITON_BUILD_PYTHON_MODULE ON)'
+          echo 'set(TRITON_BUILD_NVIDIA_GSAN_RUNTIME ON)'
+          sed -n '/^if(TRITON_BUILD_PYTHON_MODULE)$/,/^  add_triton_plugin(/{ /^  add_triton_plugin(/!p; }' third_party/nvidia/CMakeLists.txt
+          echo 'endif()'
+        } > "$probe/CMakeLists.txt"
+        cmake -S "$probe" -B "$probe/build" -DLLVM_SYSPATH="$sdk" -DTRITON_GSAN_CLANGXX="$sdk/bin/clang++"
+        cmake --build "$probe/build" --target TritonNVIDIAGSanRuntime --verbose
+        for ir in "$probe"/backend/lib/{gsan,gsan-profile}.ll; do
+          test -s "$ir"
+          grep -m1 'clang version 20\.' "$ir"
+          "$GITHUB_WORKSPACE/$llvm_install_dir/bin/llvm-as" "$ir" -o /dev/null
+        done
 
     - name: Check the LLVM SDK
       shell: bash
@@ -206,11 +131,10 @@ jobs:
         echo "$libs"
         [[ "$version" == 24.* && "$libs" != *-lxml2* && "$libs" != *-llzma* ]]
         "$sdk/bin/mlir-opt" --version
-        sha256sum "$llvm_install_dir.tar.gz" > "$RUNNER_TEMP/sdk.sha256"
-        cat "$RUNNER_TEMP/sdk.sha256"
+        sha256sum "$llvm_install_dir.tar.gz" > "$llvm_install_dir.sha256"
+        cat "$llvm_install_dir.sha256"
 
     - name: Test CMake import and linking without LibLZMA or LibXml2
-      if: matrix.config.target-os == 'ubuntu'
       shell: bash
       run: |
         sdk="$GITHUB_WORKSPACE/$llvm_install_dir"
@@ -241,49 +165,82 @@ jobs:
         cmake --build "$test_dir/build"
         "$test_dir/build/consumer"
 
-    - name: Upload Build Artifacts
+    - name: Upload verified SDK and its checksum
       uses: actions/upload-artifact@v4
       with:
-        name: llvm-${{ matrix.config.target-os }}-${{ matrix.config.arch }}
-        path: ${{ env.llvm_install_dir }}.tar.gz
+        name: verified-ubuntu-${{ matrix.arch }}
+        path: |
+          ${{ env.llvm_install_dir }}.tar.gz
+          ${{ env.llvm_install_dir }}.sha256
         compression-level: 0
         if-no-files-found: error
 
-    - name: Setup obsutil and upload to OBS
-      if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-      shell: bash
-      env:
-        AK: ${{ secrets.OBS_AK }}
-        SK: ${{ secrets.OBS_SK }}
-        ARCH: ${{ matrix.config.arch == 'x64' && 'amd64' || 'arm64' }}
-      run: |
-        set -eu
-        if [ -z "${AK}" ] || [ -z "${SK}" ]; then
-          echo "OBS credentials are empty."
-          exit 1
-        fi
-        curl -fsSL --retry 3 "https://obs-community.obs.cn-north-1.myhuaweicloud.com/obsutil/current/obsutil_linux_${ARCH}.tar.gz" -o obsutil.tar.gz
-        gzip -t obsutil.tar.gz || { echo "obsutil.tar.gz is not a valid gzip"; exit 1; }
-        tar xzf obsutil.tar.gz
-        rm -f obsutil.tar.gz
-        mv obsutil_linux_* obsutil
-
-        umask 077
-        trap 'rm -f "$HOME/.obsutilconfig"' EXIT
-        obsutil/obsutil config -i="${AK}" -k="${SK}" -e=https://obs.cn-southwest-2.myhuaweicloud.com
-        unset AK SK
-        file="$llvm_install_dir.tar.gz"
-        url="https://triton-ascend-artifacts.obs.myhuaweicloud.com/llvm-builds/$file"
-        status=$(curl -sSI --retry 3 -o /dev/null -w '%{http_code}' "$url")
-        case "$status" in
-          404) obsutil/obsutil cp -u "$file" obs://triton-ascend-artifacts/llvm-builds/ ;;
-          200) echo "Verifying existing object $file" ;;
-          *) echo "Unexpected response for $file: $status"; exit 1 ;;
-        esac
-        cd "$RUNNER_TEMP"
-        curl -fsSL --retry 3 --retry-all-errors "$url" -o "$file"
-        sha256sum -c sdk.sha256
-        echo "[$file]($url) — SHA-256 $(cut -d' ' -f1 sdk.sha256)" >> "$GITHUB_STEP_SUMMARY"
-
-    - name: Dump Sccache Statistics
-      run: sccache --show-stats
+  publish:
+    needs: build
+    if: github.repository == 'xuedinge233/triton-ascend' && github.event_name == 'push' && github.ref == 'refs/heads/ci/llvm-pr3954-gsan20'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: verified-ubuntu-*
+          merge-multiple: true
+      - name: Verify both inputs and prepare obsutil
+        run: |
+          set -eu
+          sha256sum -c llvm-18f9e623-b41f0d5e-ubuntu-{arm64,x64}.sha256
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://obs-community.obs.cn-north-1.myhuaweicloud.com/obsutil/current/obsutil_linux_amd64.tar.gz -o obsutil.tar.gz
+          tar -xzf obsutil.tar.gz
+          install -m 0700 obsutil_linux_amd64*/obsutil "$RUNNER_TEMP/obsutil"
+      - name: Back up both previous versions and publish the verified tarballs
+        env:
+          AK: ${{ secrets.OBS_AK }}
+          SK: ${{ secrets.OBS_SK }}
+        run: |
+          set -euo pipefail
+          obs="$RUNNER_TEMP/obsutil"
+          cfg="$HOME/.obsutilconfig"
+          umask 077
+          trap 'rm -f "$cfg"' EXIT
+          "$obs" config -i="$AK" -k="$SK" -e=https://obs.cn-southwest-2.myhuaweicloud.com
+          unset AK SK
+          bucket=obs://triton-ascend-artifacts/llvm-builds
+          public=https://triton-ascend-artifacts.obs.myhuaweicloud.com/llvm-builds
+          backup=backups/pr-3954-pre-gsan-50003472539
+          declare -A old=( [arm64]=0ea084e4e188e388554a90f5368655af-32 [x64]=b8e522c70e31b9b5371d11cdd6be805b-33 )
+          declare -A original_sha=(
+            [arm64]=c49600b7b50f661410c21d375f6786709dcbe31b2cdcc647522047d6ff762003
+            [x64]=728819977d857d5d282c788319b300931366c0b5bddb5894e612ab8e163519e2
+          )
+          etag() { curl -fsSI --retry 3 "$1" | awk 'tolower($1)=="etag:" {gsub(/["\r]/,"",$2); print $2}'; }
+          public_sha() { curl -fsSL --retry 3 "$1" -o "$RUNNER_TEMP/readback" && sha256sum "$RUNNER_TEMP/readback" | cut -d' ' -f1; }
+          declare -A todo
+          for arch in arm64 x64; do
+            file=llvm-18f9e623-b41f0d5e-ubuntu-$arch.tar.gz
+            current=$(etag "$public/$file")
+            expected=$(cut -d' ' -f1 "${file%.tar.gz}.sha256")
+            if [[ "$current" != "${old[$arch]}" ]]; then
+              test "$(public_sha "$public/$file")" = "$expected"
+              echo "$arch already published and verified"
+              continue
+            fi
+            if ! "$obs" stat "$bucket/$backup/$file" >/dev/null; then
+              "$obs" cp "$bucket/$file" "$bucket/$backup/$file" -f
+            fi
+            # Verify the backup against the SHA-256 recorded by the original upload.
+            "$obs" cp "$bucket/$backup/$file" "$RUNNER_TEMP/backup-$arch" -f
+            echo "${original_sha[$arch]}  $RUNNER_TEMP/backup-$arch" | sha256sum -c -
+            rm "$RUNNER_TEMP/backup-$arch"
+            echo "Backup verified: $backup/$file SHA256 ${original_sha[$arch]}"
+            todo[$arch]=yes
+          done
+          for arch in arm64 x64; do
+            [[ -n "${todo[$arch]:-}" ]] || continue
+            file=llvm-18f9e623-b41f0d5e-ubuntu-$arch.tar.gz
+            test "$(etag "$public/$file")" = "${old[$arch]}"
+            "$obs" cp "$file" "$bucket/$file" -f
+            expected=$(cut -d' ' -f1 "${file%.tar.gz}.sha256")
+            test "$(public_sha "$public/$file")" = "$expected"
+            echo "$file public SHA256 $expected"
+          done
