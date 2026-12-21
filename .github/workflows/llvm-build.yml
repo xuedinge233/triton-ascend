@@ -1,31 +1,24 @@
-name: LLVM Build
+name: LLVM 24 SDK for PR 3968
 
+# Inputs from triton-lang/triton-ascend#3968 at 6a1a670a86da6d3ef2fe776fccf96625d20cfb47.
 on:
   push:
-    branches: [ci/llvm-pr3954-b41f0d5e]
-  pull_request:
-    branches: [release/**, main]
-    paths:
-      - cmake/llvm-info.json
-      - third_party/ascend/patch/llvm_patch_*.patch
-      - .github/workflows/llvm-build.yml
-      - .github/workflows/build/almalinux.Dockerfile
+    branches: [ci/llvm-pr3968-d59eff75]
   workflow_dispatch:
 
 concurrency:
-  group: llvm-build-${{ github.ref }}
-  cancel-in-progress: true
+  group: llvm-pr3968-d59eff75
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 env:
   SCCACHE_DIR: ${{ github.workspace }}/sccache
 
-permissions:
-  contents: read
-  id-token: write
-
 jobs:
-
   build:
+    if: github.repository == 'xuedinge233/triton-ascend' && github.ref == 'refs/heads/ci/llvm-pr3968-d59eff75'
     name: Build on ${{ matrix.config.runner }}
     runs-on: ${{ matrix.config.runs_on }}
     timeout-minutes: 360
@@ -42,6 +35,8 @@ jobs:
     steps:
     - name: Checkout Repo
       uses: actions/checkout@v5
+      with:
+        persist-credentials: false
 
     - name: Free disk space
       uses: jlumbroso/free-disk-space@main
@@ -55,14 +50,15 @@ jobs:
       run: |
         curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /usr/share/keyrings/apt.llvm.org.asc > /dev/null
         echo "deb [signed-by=/usr/share/keyrings/apt.llvm.org.asc] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-20 main" | sudo tee /etc/apt/sources.list.d/llvm-toolchain.list
-        sudo apt-get update
-        sudo apt-get install -y --no-install-recommends clang-20 lld-20
+        sudo apt-get -o Acquire::Retries=5 update
+        sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang-20 lld-20
         echo "/usr/lib/llvm-20/bin" >> "$GITHUB_PATH"
 
     - name: Fetch LLVM Commit Hash
       shell: bash
       run: |
         LLVM_COMMIT_HASH="$(python3 -c "import json; print(json.load(open('cmake/llvm-info.json'))['llvm_hash'])")"
+        test "$LLVM_COMMIT_HASH" = "18f9e623e4c891ba31ff817c07197707ac9bc593"
         echo "Found LLVM commit hash: ${LLVM_COMMIT_HASH}"
         echo "llvm_commit_hash=${LLVM_COMMIT_HASH}" >> ${GITHUB_ENV}
 
@@ -86,6 +82,8 @@ jobs:
         else
           PATCH_HASH="00000000"
         fi
+        test "$PATCH_HASH" = "d59eff75"
+        echo "d59eff75a2aeb37c01200171513ce2b77453c4db85c65dc2662c63b4aca214ca  $PATCH_DIR/llvm_patch_18f9e62.patch" | sha256sum -c -
         echo "Patch hash: ${PATCH_HASH}"
         echo "patch_hash=${PATCH_HASH}" >> ${GITHUB_ENV}
 
@@ -96,6 +94,7 @@ jobs:
     - name: Checkout LLVM
       uses: actions/checkout@v5
       with:
+        persist-credentials: false
         repository: llvm/llvm-project
         path: llvm-project
         ref: ${{ env.llvm_commit_hash }}
@@ -136,8 +135,6 @@ jobs:
       env:
         LLVM_INSTALL_DIR: ${{ env.llvm_install_dir }}
       run: >
-        python3 -m pip install -r llvm-project/mlir/python/requirements.txt
-
         cmake -GNinja -Bllvm-project/build
         -DCMAKE_BUILD_TYPE=Release
         -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
@@ -159,8 +156,6 @@ jobs:
         llvm-project/llvm
 
         ninja -C llvm-project/build install
-
-        tar czf "${LLVM_INSTALL_DIR}.tar.gz" "${LLVM_INSTALL_DIR}"
 
     - name: Ensure sccache dir exists
       if: matrix.config.target-os == 'almalinux'
@@ -192,9 +187,85 @@ jobs:
         rm -rf "${SCCACHE_DIR_PATH}" "${LLVM_INSTALL_DIR}"
         tar xzf llvm.tar.gz
         mv install "${LLVM_INSTALL_DIR}"
-        tar czf "${LLVM_INSTALL_DIR}.tar.gz" "${LLVM_INSTALL_DIR}"
         tar xzf sccache.tar.gz
         rm -f llvm.tar.gz sccache.tar.gz
+
+    - name: Add a relocatable clang++ 20 driver without replacing LLVM or LLD
+      if: matrix.config.target-os == 'ubuntu'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sdk="$GITHUB_WORKSPACE/$llvm_install_dir"
+        mkdir "$RUNNER_TEMP/clang-debs"
+        cd "$RUNNER_TEMP/clang-debs"
+        apt-get -o Acquire::Retries=5 download clang-20 libclang-common-20-dev libclang-cpp20 libllvm20
+        for deb in *.deb; do dpkg-deb -x "$deb" tools; done
+        cd tools/usr
+        for item in bin/clang++ lib/libLLVM.so.20.1 lib/libclang-cpp.so.20.1 lib/clang/20 share/licenses/clang-20; do
+          [[ ! -e "$sdk/$item" && ! -L "$sdk/$item" ]]
+        done
+        install -m 0755 lib/llvm-20/bin/clang "$sdk/bin/clang++"
+        install -m 0644 lib/*-linux-gnu/libLLVM.so.20.1 lib/*-linux-gnu/libclang-cpp.so.20.1 "$sdk/lib/"
+        mkdir -p "$sdk/lib/clang" "$sdk/share/licenses/clang-20"
+        cp -aL lib/llvm-20/lib/clang/20 "$sdk/lib/clang/"
+        for pkg in clang-20 libclang-common-20-dev libclang-cpp20 libllvm20; do
+          cp -L "share/doc/$pkg/copyright" "$sdk/share/licenses/clang-20/$pkg"
+        done
+
+    - name: Package LLVM
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v pigz >/dev/null; then
+          tar -cf - "$llvm_install_dir" | pigz -p 2 > "$llvm_install_dir.tar.gz"
+        else
+          tar -czf "$llvm_install_dir.tar.gz" "$llvm_install_dir"
+        fi
+
+    - name: Verify the archived Clang driver in a different prefix
+      if: matrix.config.target-os == 'ubuntu'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Test the archive contents in a different prefix.
+        mkdir -p "$RUNNER_TEMP/relocated"
+        tar -xzf "$llvm_install_dir.tar.gz" -C "$RUNNER_TEMP/relocated" \
+          "$llvm_install_dir/bin/clang++" "$llvm_install_dir/lib/libLLVM.so.20.1" \
+          "$llvm_install_dir/lib/libclang-cpp.so.20.1" "$llvm_install_dir/lib/clang/20"
+        sdk="$RUNNER_TEMP/relocated/$llvm_install_dir"
+        unset LD_LIBRARY_PATH
+        "$sdk/bin/clang++" --version | grep 'clang version 20\.'
+        test -f "$("$sdk/bin/clang++" -print-resource-dir)/include/stddef.h"
+        ldd "$sdk/bin/clang++" | tee "$RUNNER_TEMP/linked-libs"
+        for lib in libLLVM.so.20.1 libclang-cpp.so.20.1; do
+          resolved=$(awk -v lib="$lib" '$1==lib {print $3}' "$RUNNER_TEMP/linked-libs")
+          test "$(realpath "$resolved")" = "$sdk/lib/$lib"
+        done
+
+    - name: Build both NVIDIA GSan runtime IR files using the packaged compiler
+      if: matrix.config.target-os == 'ubuntu'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sdk="$RUNNER_TEMP/relocated/$llvm_install_dir"
+        probe="$RUNNER_TEMP/gsan"
+        mkdir -p "$probe"
+        {
+          echo 'cmake_minimum_required(VERSION 3.20)'
+          echo 'project(triton LANGUAGES NONE)'
+          echo "set(triton_SOURCE_DIR \"$GITHUB_WORKSPACE\")"
+          echo 'set(TRITON_BUILD_PYTHON_MODULE ON)'
+          echo 'set(TRITON_BUILD_NVIDIA_GSAN_RUNTIME ON)'
+          sed -n '/^if(TRITON_BUILD_PYTHON_MODULE)$/,/^  add_triton_plugin(/{ /^  add_triton_plugin(/!p; }' third_party/nvidia/CMakeLists.txt
+          echo 'endif()'
+        } > "$probe/CMakeLists.txt"
+        cmake -S "$probe" -B "$probe/build" -DLLVM_SYSPATH="$sdk" -DTRITON_GSAN_CLANGXX="$sdk/bin/clang++"
+        cmake --build "$probe/build" --target TritonNVIDIAGSanRuntime --verbose
+        for ir in "$probe"/backend/lib/{gsan,gsan-profile}.ll; do
+          test -s "$ir"
+          grep -m1 'clang version 20\.' "$ir"
+          "$GITHUB_WORKSPACE/$llvm_install_dir/bin/llvm-as" "$ir" -o /dev/null
+        done
 
     - name: Check the LLVM SDK
       shell: bash
@@ -206,8 +277,11 @@ jobs:
         echo "$libs"
         [[ "$version" == 24.* && "$libs" != *-lxml2* && "$libs" != *-llzma* ]]
         "$sdk/bin/mlir-opt" --version
-        sha256sum "$llvm_install_dir.tar.gz" > "$RUNNER_TEMP/sdk.sha256"
-        cat "$RUNNER_TEMP/sdk.sha256"
+        "$sdk/bin/ld.lld" --version | grep -F 'LLD 24.'
+        echo 'module { func.func @identity(%x: f8HIF) -> f8HIF { return %x : f8HIF } }' > "$RUNNER_TEMP/hif8.mlir"
+        "$sdk/bin/mlir-opt" "$RUNNER_TEMP/hif8.mlir" -o "$RUNNER_TEMP/roundtrip.mlir"
+        "$sdk/bin/mlir-opt" "$RUNNER_TEMP/roundtrip.mlir" | grep -F 'f8HIF'
+        sha256sum "$llvm_install_dir.tar.gz" | tee "$llvm_install_dir.sha256"
 
     - name: Test CMake import and linking without LibLZMA or LibXml2
       if: matrix.config.target-os == 'ubuntu'
@@ -235,6 +309,7 @@ jobs:
         }
         CPP
         cmake -S "$test_dir" -B "$test_dir/build" -G Ninja \
+          -DCMAKE_CXX_COMPILER="$sdk/bin/clang++" -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld \
           -DLLVM_DIR="$sdk/lib/cmake/llvm" -DMLIR_DIR="$sdk/lib/cmake/mlir" \
           -DLLD_DIR="$sdk/lib/cmake/lld" -DCMAKE_DISABLE_FIND_PACKAGE_LibLZMA=ON \
           -DCMAKE_DISABLE_FIND_PACKAGE_LibXml2=ON
@@ -245,19 +320,46 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: llvm-${{ matrix.config.target-os }}-${{ matrix.config.arch }}
-        path: ${{ env.llvm_install_dir }}.tar.gz
+        path: |
+          ${{ env.llvm_install_dir }}.tar.gz
+          ${{ env.llvm_install_dir }}.sha256
         compression-level: 0
         if-no-files-found: error
 
+    - name: Dump Sccache Statistics
+      run: sccache --show-stats
+      continue-on-error: true
+
+  publish:
+    needs: build
+    name: Publish ${{ matrix.os }}-${{ matrix.arch }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu, almalinux]
+        arch: [arm64, x64]
+    env:
+      llvm_install_dir: llvm-18f9e623-d59eff75-${{ matrix.os }}-${{ matrix.arch }}
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: llvm-${{ matrix.os }}-${{ matrix.arch }}
+    - name: Verify the build artifact
+      shell: bash
+      run: |
+        set -euo pipefail
+        sha256sum --check "$llvm_install_dir.sha256"
+        cp "$llvm_install_dir.sha256" "$RUNNER_TEMP/sdk.sha256"
     - name: Setup obsutil and upload to OBS
-      if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
       shell: bash
       env:
         AK: ${{ secrets.OBS_AK }}
         SK: ${{ secrets.OBS_SK }}
-        ARCH: ${{ matrix.config.arch == 'x64' && 'amd64' || 'arm64' }}
+        ARCH: amd64
       run: |
-        set -eu
+        set -euo pipefail
         if [ -z "${AK}" ] || [ -z "${SK}" ]; then
           echo "OBS credentials are empty."
           exit 1
@@ -284,6 +386,3 @@ jobs:
         curl -fsSL --retry 3 --retry-all-errors "$url" -o "$file"
         sha256sum -c sdk.sha256
         echo "[$file]($url) — SHA-256 $(cut -d' ' -f1 sdk.sha256)" >> "$GITHUB_STEP_SUMMARY"
-
-    - name: Dump Sccache Statistics
-      run: sccache --show-stats
