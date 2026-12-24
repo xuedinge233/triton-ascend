@@ -1,4 +1,4 @@
-name: Build Clang 20 images from upstream/main
+name: Build Clang 20 images for Ascend 950
 on:
   workflow_dispatch:
 
@@ -15,7 +15,7 @@ env:
 
 jobs:
   build:
-    if: github.repository == 'xuedinge233/triton-ascend' && github.ref == 'refs/heads/ci/clang20-upstream-main'
+    if: github.repository == 'xuedinge233/triton-ascend' && github.ref == 'refs/heads/ci/clang20-950'
     name: Build ${{ matrix.config.tag }} ${{ matrix.arch }}
     runs-on: ${{ matrix.arch == 'amd64' && 'ubuntu-22.04' || 'ubuntu-22.04-arm' }}
     timeout-minutes: 110
@@ -25,30 +25,18 @@ jobs:
       matrix:
         arch: [amd64, arm64]
         config:
-          - tag: 9.2.1-a3-ubuntu22.04-py3.10
+          - tag: 9.2.1-950-ubuntu22.04-py3.10
             torch_npu: "2.13.0"
-            digest: sha256:b09e2c6390ba128fcf017ac59cf4f6c9fe01b55680644868495147629a9399f2
-          - tag: 9.2.1-a3-ubuntu22.04-py3.11
+            digest: sha256:f9035a048e72e7683898bd5908091f4267d30ea2fff53fc19ebee0384c339787
+          - tag: 9.2.1-950-ubuntu22.04-py3.11
             torch_npu: "2.13.0"
-            digest: sha256:0024a098daff5b35b8fd28dadba7fee3de16a85a09ca022da592f31b167717e2
-          - tag: 9.2.1-910b-ubuntu22.04-py3.10
+            digest: sha256:abf8fb1086446a451184f69c4299c684716628c5e734f0feaa988d1456556588
+          - tag: 9.2.2-950-ubuntu22.04-py3.10
             torch_npu: "2.13.0"
-            digest: sha256:dd192b129c022f2a62e370e2ba52e9dbf29133bde9d327dd0c38df34409ac031
-          - tag: 9.2.1-910b-ubuntu22.04-py3.11
+            digest: sha256:8a43edca9ed4976c1c97e20d631a3c06d5e9907c080a932a5adfd31afd23df94
+          - tag: 9.2.2-950-ubuntu22.04-py3.11
             torch_npu: "2.13.0"
-            digest: sha256:3bc4bb9146233917f241fbc99af6540b256deade533ab901eb2edcaa2be7e2c9
-          - tag: 9.2.2-a3-ubuntu22.04-py3.10
-            torch_npu: "2.13.0"
-            digest: sha256:fb5920ea9867c95699f7456174fe23ef5d8f1668b6fb235d3718e26b431bc349
-          - tag: 9.2.2-a3-ubuntu22.04-py3.11
-            torch_npu: "2.13.0"
-            digest: sha256:d045e61a6bfacc83b6aa4337cee48e5b6281532db3c94e532ebb4cb0ecd50954
-          - tag: 9.2.2-910b-ubuntu22.04-py3.10
-            torch_npu: "2.13.0"
-            digest: sha256:035a449d06d19bc07ccee6788aeb143d6ff874ed9a4b04f4e156fdcda33362d4
-          - tag: 9.2.2-910b-ubuntu22.04-py3.11
-            torch_npu: "2.13.0"
-            digest: sha256:3b3d27a301a864ed60e5cb1d3927f11bae192db2286cf448c5b9b034c7b2f080
+            digest: sha256:701523c4e147161148c870c7c0065aa138f903131925f38ea04fdb366f26602d
     env:
       TAG: ${{ matrix.config.tag }}
       ARCH: ${{ matrix.arch }}
@@ -91,14 +79,10 @@ jobs:
       fail-fast: false
       matrix:
         tag:
-          - 9.2.1-a3-ubuntu22.04-py3.10
-          - 9.2.1-a3-ubuntu22.04-py3.11
-          - 9.2.1-910b-ubuntu22.04-py3.10
-          - 9.2.1-910b-ubuntu22.04-py3.11
-          - 9.2.2-a3-ubuntu22.04-py3.10
-          - 9.2.2-a3-ubuntu22.04-py3.11
-          - 9.2.2-910b-ubuntu22.04-py3.10
-          - 9.2.2-910b-ubuntu22.04-py3.11
+          - 9.2.1-950-ubuntu22.04-py3.10
+          - 9.2.1-950-ubuntu22.04-py3.11
+          - 9.2.2-950-ubuntu22.04-py3.10
+          - 9.2.2-950-ubuntu22.04-py3.11
     env:
       TAG: ${{ matrix.tag }}
     steps:
